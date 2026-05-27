@@ -12,7 +12,7 @@ from click import ClickException
 from click.testing import CliRunner
 from sqlmesh import RuntimeEnv
 from sqlmesh.cli.project_init import ProjectTemplate, init_example_project
-from sqlmesh.cli.main import cli
+from sqlmesh.cli.main import cli, _clean_sqlmesh_version
 from sqlmesh.core.context import Context
 from sqlmesh.integrations.dlt import generate_dlt_models
 from sqlmesh.utils.date import now_ds, time_like_to_str, timedelta, to_datetime, yesterday_ds
@@ -153,7 +153,7 @@ def test_version(runner, tmp_path):
 
     result = runner.invoke(cli, ["--log-file-dir", tmp_path, "--version"])
     assert result.exit_code == 0
-    assert SQLMESH_VERSION in result.output
+    assert _clean_sqlmesh_version(SQLMESH_VERSION) in result.output
 
 
 def test_plan_no_config(runner, tmp_path):
