@@ -1,0 +1,41 @@
+variables:
+  DOCKER_REGISTRY: "harbor.cap.tryg.net"
+  TEST_RUNNER_IMAGE: "docker-hub/python:3.12.8"
+
+stages:
+  - prepare
+  - test
+
+
+.default_template:
+  tags:
+    - k8s
+    - cap
+    - oci
+
+# Avoiding scheduling duplicate pipeline using CI_OPEN_MERGE_REQUESTS (according to https://docs.gitlab.com/ci/yaml/workflow/#switch-between-branch-pipelines-and-merge-request-pipelines)
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "pipeline"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+cicd-tests:
+  extends: .default_template
+  image: "$DOCKER_REGISTRY/$TEST_RUNNER_IMAGE"
+  stage: test
+  before_script:
+    - apt-get update && apt-get install -y default-jdk unixodbc
+    - make install-dev
+  script:
+    - make cicd-test
+
+style-tests:
+  extends: .default_template
+  image: "$DOCKER_REGISTRY/$TEST_RUNNER_IMAGE"
+  stage: test
+  before_script:
+    - make install-dev
+  script:
+    - make style

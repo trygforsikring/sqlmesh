@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import typing as t
 from pathlib import Path
@@ -43,11 +44,17 @@ SKIP_LOAD_COMMANDS = (
 SKIP_CONTEXT_COMMANDS = ("init", "ui")
 
 
+def _clean_sqlmesh_version(version: str) -> str:
+    # Fork tags have suffixes, e.g. v0.234.0.post1
+    # We strip them for internal use to avoid unnecessary sqlmesh DB migrations.
+    return re.sub(r"\.post.*$", "", version)
+
+
 def _sqlmesh_version() -> str:
     try:
         from sqlmesh import __version__
 
-        return __version__
+        return _clean_sqlmesh_version(__version__)
     except ImportError:
         return "0.0.0"
 
