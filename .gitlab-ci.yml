@@ -1,6 +1,8 @@
 variables:
   DOCKER_REGISTRY: "harbor.cap.tryg.net"
   TEST_RUNNER_IMAGE: "docker-hub/python:3.12.8"
+  # setuptools_scm needs enough tag history to derive the package version; keep this above the expected commits since the last release tag.
+  GIT_DEPTH: "100"
 
 stages:
   - prepare
