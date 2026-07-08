@@ -17,9 +17,15 @@ DEV = "dev"
 
 SNAPSHOTS_PATH = "snapshots"
 """Snapshots path"""
-DEFAULT_SNAPSHOT_TTL = "in 1 week"
+# Introducing a global default override for the global fallback constant DEFAULT_SNAPSHOT_TTL.
+# Use SQLMESH__SNAPSHOT_TTL to override the config field instead and keep the global fallback unchanged.
+# See https://gitlab.devops.prdroot.net/service/dwh/edh/tryg360-universe/databricks-platform/tryg-360-next-dbx/-/issues/794
+DEFAULT_SNAPSHOT_TTL = os.getenv("SQLMESH_GLOBAL__SNAPSHOT_TTL", "in 3 hours")
 """Default snapshot TTL"""
-DEFAULT_ENVIRONMENT_TTL = "in 1 week"
+# Introducing a global default override for the global fallback constant DEFAULT_ENVIRONMENT_TTL.
+# Use SQLMESH__ENVIRONMENT_TTL to override the config field instead and keep the global fallback unchanged.
+# See https://gitlab.devops.prdroot.net/service/dwh/edh/tryg360-universe/databricks-platform/tryg-360-next-dbx/-/issues/794
+DEFAULT_ENVIRONMENT_TTL = os.getenv("SQLMESH_GLOBAL__ENVIRONMENT_TTL", "in 2 days")
 """Default environment TTL"""
 IGNORE_PATTERNS = [
     ".ipynb_checkpoints/*",

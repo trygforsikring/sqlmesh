@@ -1187,7 +1187,9 @@ WHERE
 @time_machine.travel(FREEZE_TIME)
 def test_environments(runner, tmp_path):
     create_example_project(tmp_path)
-    ttl = time_like_to_str(to_datetime(now_ds()) + timedelta(days=7))
+    ttl = time_like_to_str(
+        to_datetime(now_ds()) + timedelta(days=2)
+    )  # Changing this in accordance to the change in c.DEFAULT_ENVIRONMENT_TTL
 
     # create dev environment and backfill
     runner.invoke(
