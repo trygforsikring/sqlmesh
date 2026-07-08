@@ -108,25 +108,17 @@ class OptimizedQueryCache:
         if not isinstance(model, SqlModel):
             return False
 
-        name = self._entry_name(model) if name is None else name
-        cache_entry = self._file_cache.get(name)
-        if cache_entry:
-            try:
-                # If the optimized rendered query is None, then there are likely adapter calls in the query
-                # that prevent us from rendering it at load time. This means that we can safely set the
-                # unoptimized cache to None as well to prevent attempts to render it downstream.
-                optimized = cache_entry.optimized_rendered_query is not None
-                model._query_renderer.update_cache(
-                    cache_entry.optimized_rendered_query,
-                    cache_entry.renderer_violations,
-                    optimized=optimized,
-                )
-                return True
-            except Exception as ex:
-                logger.warning("Failed to load a cache entry '%s': %s", name, ex)
+        renderer = model._query_renderer
+        if renderer._optimized_cache is not None or renderer._optimized_cache_loader is not None:
+            return True
 
-        self._put(name, model)
-        return False
+        name = self._entry_name(model) if name is None else name
+        exists = self._file_cache.exists(name)
+        if not exists:
+            self._put(name, model)
+
+        renderer.set_optimized_cache_loader(lambda: self._file_cache.get(name))
+        return exists
 
     def put(self, model: Model) -> t.Optional[str]:
         if not isinstance(model, SqlModel):

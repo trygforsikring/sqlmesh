@@ -518,11 +518,35 @@ class QueryRenderer(BaseExpressionRenderer):
     def __init__(self, *args: t.Any, **kwargs: t.Any):
         super().__init__(*args, **kwargs)
         self._optimized_cache: t.Optional[exp.Query] = None
+        self._optimized_cache_loader: t.Optional[t.Callable[[], t.Optional[t.Any]]] = None
         self._violated_rules: t.Dict[type[Rule], t.Any] = {}
 
     def update_schema(self, schema: t.Dict[str, t.Any]) -> None:
         super().update_schema(schema)
         self._optimized_cache = None
+        self._optimized_cache_loader = None
+
+    def set_optimized_cache_loader(self, loader: t.Callable[[], t.Optional[t.Any]]) -> None:
+        self._optimized_cache_loader = loader
+
+    def _hydrate_optimized_cache(self) -> None:
+        if self._optimized_cache is None and self._optimized_cache_loader is not None:
+            entry = self._optimized_cache_loader()
+            if entry is not None:
+                self.update_cache(
+                    entry.optimized_rendered_query,
+                    entry.renderer_violations,
+                    optimized=entry.optimized_rendered_query is not None,
+                )
+            if self._optimized_cache is None:
+                # Disarm so we don't re-load it on every render.
+                self._optimized_cache_loader = None
+
+    def release_optimized_cache(self) -> None:
+        """Drops the hydrated optimized query if it can be re-loaded lazily later."""
+        if self._optimized_cache_loader is not None:
+            self._optimized_cache = None
+            self._violated_rules = {}
 
     def render(
         self,
@@ -563,6 +587,8 @@ class QueryRenderer(BaseExpressionRenderer):
             runtime_stage, start, end, execution_time, *kwargs.values()
         )
 
+        if should_cache:
+            self._hydrate_optimized_cache()
         if should_cache and self._optimized_cache:
             query = self._optimized_cache
         else:

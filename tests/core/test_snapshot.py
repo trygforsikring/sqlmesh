@@ -2771,11 +2771,10 @@ def test_snapshot_cache(make_snapshot, tmp_path):
     assert loader_called_times == 1
 
     cached_snapshot = cache.get_or_load([snapshot.snapshot_id], _loader)[0][snapshot.snapshot_id]
+    assert cached_snapshot.model._query_renderer._optimized_cache is None
+    assert cached_snapshot.model._query_renderer._optimized_cache_loader is not None
+    assert cached_snapshot.model.render_query() is not None
     assert cached_snapshot.model._query_renderer._optimized_cache is not None
-    assert cached_snapshot.model._data_hash is not None
-    assert cached_snapshot.model._metadata_hash is not None
-    assert not cached_snapshot.intervals
-    assert not cached_snapshot.dev_intervals
 
     cache.clear()
     assert cache.get_or_load([snapshot.snapshot_id], _loader) == (

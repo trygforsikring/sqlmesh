@@ -59,6 +59,10 @@ def test_optimized_query_cache(tmp_path: Path, mocker: MockerFixture):
     assert cache.with_optimized_query(model)
 
     assert not model._query_renderer._cache
+    assert model._query_renderer._optimized_cache is None
+    assert model._query_renderer._optimized_cache_loader is not None
+
+    assert model.render_query() is not None
     assert model._query_renderer._optimized_cache is not None
 
 
@@ -80,8 +84,10 @@ def test_optimized_query_cache_missing_rendered_query(tmp_path: Path, mocker: Mo
 
     assert cache.with_optimized_query(model)
 
+    model._query_renderer._hydrate_optimized_cache()
     assert model._query_renderer._cache == [None]
     assert model._query_renderer._optimized_cache is None
+    assert model._query_renderer._optimized_cache_loader is None
 
 
 def test_optimized_query_cache_macro_def_change(tmp_path: Path, mocker: MockerFixture):

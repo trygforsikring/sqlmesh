@@ -551,6 +551,9 @@ class _Model(ModelMeta, frozen=True):
 
         return rendered_query
 
+    def release_optimized_query_cache(self) -> None:
+        """Drops the in-memory optimized query if it can be re-loaded lazily later."""
+
     @property
     def pre_statements(self) -> t.List[exp.Expr]:
         return self._get_parsed_statements("pre_statements_")
@@ -1440,6 +1443,9 @@ class SqlModel(_Model):
                 result.append(d.VirtualUpdateStatement(expressions=self.on_virtual_update))
 
         return result
+
+    def release_optimized_query_cache(self) -> None:
+        self._query_renderer.release_optimized_cache()
 
     @property
     def is_sql(self) -> bool:
