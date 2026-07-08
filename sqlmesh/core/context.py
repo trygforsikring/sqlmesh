@@ -726,6 +726,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             for model in models:
                 # The model definition can be validated correctly only after the schema is set.
                 model.validate_definition()
+                model.release_optimized_query_cache()
 
         duplicates = set(self._models) & set(self._standalone_audits)
         if duplicates:
@@ -3221,6 +3222,7 @@ class GenericContext(BaseContext, t.Generic[C]):
                 if lint_violation:
                     found_error = True
                 all_violations.extend(violations)
+            model.release_optimized_query_cache()
 
         if raise_on_error and found_error:
             raise LinterError(
