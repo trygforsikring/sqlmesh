@@ -42,6 +42,7 @@ SKIP_LOAD_COMMANDS = (
     "table_name",
 )
 SKIP_CONTEXT_COMMANDS = ("init", "ui")
+LOCAL_ONLY_COMMANDS = ("format",)
 
 
 def _clean_sqlmesh_version(version: str) -> str:
@@ -122,6 +123,10 @@ def cli(
     configure_console(ignore_warnings=ignore_warnings)
 
     load = True
+    # Local-only gating must hold for any number of --paths, so it stays outside the block below.
+    load_state = ctx.invoked_subcommand not in LOCAL_ONLY_COMMANDS
+    if ctx.invoked_subcommand == "lint" and "--local" in sys.argv:
+        load_state = False
 
     if len(paths) == 1:
         path = os.path.abspath(paths[0])
@@ -142,6 +147,7 @@ def cli(
             config=configs,
             gateway=gateway,
             load=load,
+            load_state=load_state,
         )
     except Exception:
         if debug:
@@ -1178,6 +1184,12 @@ def environments(obj: Context) -> None:
     "--model",
     multiple=True,
     help="A model to lint. Multiple models can be linted. If no models are specified, every model will be linted.",
+)
+@click.option(
+    "--local",
+    is_flag=True,
+    expose_value=False,
+    help="Lint using only locally loaded project files without loading state.",
 )
 @click.pass_obj
 @error_handler
