@@ -62,6 +62,7 @@ from sqlmesh.core.snapshot import (
     DeployabilityIndex,
     Intervals,
     Snapshot,
+    SnapshotChangeCategory,
     SnapshotId,
     SnapshotIdBatch,
     SnapshotInfoLike,
@@ -2764,16 +2765,39 @@ class ViewStrategy(PromotableStrategy):
         render_kwargs = dict(
             execution_time=now(), snapshots=kwargs["snapshots"], engine_adapter=self.adapter
         )
+        is_materialized_view = self._is_materialized_view(model)
 
-        self.adapter.create_view(
-            target_table_name,
-            model.render_query_or_raise(**render_kwargs),
-            model.columns_to_types,
-            materialized=self._is_materialized_view(model),
-            view_properties=model.render_physical_properties(**render_kwargs),
-            table_description=model.description,
-            column_descriptions=model.column_descriptions,
-        )
+        if (
+            not is_materialized_view
+            or self.adapter.COMMENT_CREATION_MATERIALIZED_VIEW.is_in_schema_def_no_commands
+            or snapshot.is_forward_only
+            or bool(snapshot.model.physical_version)
+            or not snapshot.virtual_environment_mode.is_full
+            or snapshot.change_category == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        ):
+            logger.info("Recreating view '%s'", target_table_name)
+            self.adapter.create_view(
+                target_table_name,
+                model.render_query_or_raise(**render_kwargs),
+                model.columns_to_types,
+                materialized=is_materialized_view,
+                view_properties=model.render_physical_properties(**render_kwargs),
+                table_description=model.description,
+                column_descriptions=model.column_descriptions,
+            )
+        elif self.adapter.COMMENT_CREATION_MATERIALIZED_VIEW.supports_column_comment_commands:
+            logger.info("Updating view comments '%s'", target_table_name)
+            columns_comments_to_update = self.adapter.get_column_comments_to_update(
+                target_table_name, model.column_descriptions
+            )
+            self.adapter.alter_view_comments(
+                target_table_name,
+                materialized=is_materialized_view,
+                table_description=model.description,
+                column_descriptions=columns_comments_to_update,
+            )
+        else:
+            logger.info("No view recreation or comments update needed '%s'", target_table_name)
 
         # Apply grants after view migration
         deployability_index = kwargs.get("deployability_index")

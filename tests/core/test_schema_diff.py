@@ -9,6 +9,7 @@ from sqlmesh.core.schema_diff import (
     TableAlterColumn,
     TableAlterColumnPosition,
     TableAlterOperation,
+    column_comments_to_update,
     get_schema_differ,
     TableAlterAddColumnOperation,
     TableAlterDropColumnOperation,
@@ -2366,3 +2367,52 @@ def test_drop_operation_missing_column_error():
         str(error_message.value)
         == "Cannot drop column 'missing_column' from table 'test_table' - column not found. This may indicate a mismatch between the expected and actual table schemas."
     )
+
+
+@pytest.mark.parametrize(
+    "current, new, expected",
+    [
+        (
+            {"a": "old a", "b": "same", "c": "removed", "d": None},
+            {"a": "new a", "b": "same", "e": "new e"},
+            {"a": "new a", "e": "new e"},
+        ),
+        (
+            {"a": "", "b": None},
+            {"a": "", "b": ""},
+            {"b": ""},
+        ),
+        (
+            {},
+            {"a": "new a"},
+            {"a": "new a"},
+        ),
+        (
+            {"a": None},
+            {},
+            {},
+        ),
+        (
+            {"a": ""},
+            {},
+            {},
+        ),
+        (
+            {"a": "", "b": None, "c": "removed"},
+            {"a": "", "b": "", "c": ""},
+            {"b": "", "c": ""},
+        ),
+        (
+            {"a": "removed"},
+            {"a": ""},
+            {"a": ""},
+        ),
+        (
+            {"a": "same"},
+            {"b": "same"},
+            {"b": "same"},
+        ),
+    ],
+)
+def test_column_comments_to_update(current, new, expected):
+    assert column_comments_to_update(current, new) == expected

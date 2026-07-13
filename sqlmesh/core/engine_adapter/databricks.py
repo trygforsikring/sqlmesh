@@ -467,3 +467,11 @@ class DatabricksEngineAdapter(SparkEngineAdapter, GrantsFromInfoSchemaMixin):
         return super()._build_column_defs(
             target_columns_to_types, column_descriptions, is_view, materialized
         )
+
+    def _get_effective_table_kind(self, table_kind: str, materialized_view: bool) -> str:
+        if table_kind == "VIEW" and materialized_view:
+            return "MATERIALIZED VIEW"
+        return table_kind
+
+    def _get_alter_table_kind_statement(self, table_kind: str) -> str:
+        return f"ALTER {table_kind}"

@@ -21,6 +21,7 @@ from sqlmesh.core.dialect import schema_, to_schema
 from sqlmesh.core.engine_adapter import EngineAdapter, create_engine_adapter, BigQueryEngineAdapter
 from sqlmesh.core.engine_adapter.base import MERGE_SOURCE_ALIAS, MERGE_TARGET_ALIAS
 from sqlmesh.core.engine_adapter.shared import (
+    CommentCreationView,
     DataObject,
     DataObjectType,
     InsertOverwriteStrategy,
@@ -1517,6 +1518,168 @@ def test_migrate_view(
             ),
         ]
     )
+
+
+@pytest.mark.parametrize(
+    "change_category",
+    [
+        SnapshotChangeCategory.BREAKING,
+        SnapshotChangeCategory.NON_BREAKING,
+        SnapshotChangeCategory.METADATA,
+    ],
+)
+def test_migrate_materialized_view_updates_comments_without_recreating(
+    mocker: MockerFixture,
+    make_snapshot,
+    make_mocked_engine_adapter,
+    change_category: SnapshotChangeCategory,
+):
+    model = SqlModel(
+        name="test_schema.test_model",
+        kind=ViewKind(materialized=True),
+        description="my_description",
+        column_descriptions={"c": "new c description", "a": "new a description"},
+        query=parse_one("SELECT c, a FROM tbl"),
+    )
+    snapshot = make_snapshot(model, version="1")
+    snapshot.change_category = change_category
+    snapshot.forward_only = False
+
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+    adapter.SUPPORTS_MATERIALIZED_VIEWS = True
+    adapter.COMMENT_CREATION_MATERIALIZED_VIEW = CommentCreationView.IN_SCHEMA_DEF_AND_COMMANDS
+    adapter.with_settings = lambda **kwargs: adapter  # type: ignore
+    create_view_mock = mocker.patch.object(adapter, "create_view")
+    alter_view_comments_mock = mocker.patch.object(adapter, "alter_view_comments")
+    get_column_comments_to_update_mock = mocker.patch.object(
+        adapter,
+        "get_column_comments_to_update",
+        return_value={"c": "new c description"},
+    )
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.base.EngineAdapter.get_data_objects",
+        return_value=[
+            DataObject(
+                schema="sqlmesh__test_schema",
+                name=f"test_schema__test_model__{snapshot.version}",
+                type=DataObjectType.MATERIALIZED_VIEW,
+            )
+        ],
+    )
+
+    evaluator = SnapshotEvaluator(adapter)
+    evaluator.migrate([snapshot], {})
+
+    create_view_mock.assert_not_called()
+    get_column_comments_to_update_mock.assert_called_once_with(
+        f"sqlmesh__test_schema.test_schema__test_model__{snapshot.version}",
+        {"c": "new c description", "a": "new a description"},
+    )
+    alter_view_comments_mock.assert_called_once_with(
+        f"sqlmesh__test_schema.test_schema__test_model__{snapshot.version}",
+        materialized=True,
+        table_description="my_description",
+        column_descriptions={"c": "new c description"},
+    )
+
+
+def test_migrate_materialized_view_comments_unsupported(
+    mocker: MockerFixture,
+    make_snapshot,
+    make_mocked_engine_adapter,
+):
+    model = SqlModel(
+        name="test_schema.test_model",
+        kind=ViewKind(materialized=True),
+        description="my_description",
+        query=parse_one("SELECT c, a FROM tbl"),
+    )
+    snapshot = make_snapshot(model, version="1")
+    snapshot.change_category = SnapshotChangeCategory.METADATA
+    snapshot.forward_only = False
+
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+    adapter.SUPPORTS_MATERIALIZED_VIEWS = True
+    adapter.COMMENT_CREATION_MATERIALIZED_VIEW = CommentCreationView.UNSUPPORTED
+    adapter.with_settings = lambda **kwargs: adapter  # type: ignore
+    create_view_mock = mocker.patch.object(adapter, "create_view")
+    alter_view_comments_mock = mocker.patch.object(adapter, "alter_view_comments")
+    get_column_comments_to_update_mock = mocker.patch.object(
+        adapter, "get_column_comments_to_update"
+    )
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.base.EngineAdapter.get_data_objects",
+        return_value=[
+            DataObject(
+                schema="sqlmesh__test_schema",
+                name=f"test_schema__test_model__{snapshot.version}",
+                type=DataObjectType.MATERIALIZED_VIEW,
+            )
+        ],
+    )
+
+    evaluator = SnapshotEvaluator(adapter)
+    evaluator.migrate([snapshot], {})
+
+    create_view_mock.assert_not_called()
+    alter_view_comments_mock.assert_not_called()
+    get_column_comments_to_update_mock.assert_not_called()
+
+
+def test_migrate_materialized_view_recreates_when_comments_only_in_schema_def(
+    mocker: MockerFixture,
+    make_snapshot,
+    make_mocked_engine_adapter,
+):
+    model = SqlModel(
+        name="test_schema.test_model",
+        kind=ViewKind(materialized=True),
+        description="my_description",
+        column_descriptions={"c": "new c description", "a": "new a description"},
+        query=parse_one("SELECT c, a FROM tbl"),
+    )
+    snapshot = make_snapshot(model, version="1")
+    snapshot.change_category = SnapshotChangeCategory.METADATA
+    snapshot.forward_only = False
+
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+    adapter.SUPPORTS_MATERIALIZED_VIEWS = True
+    adapter.COMMENT_CREATION_MATERIALIZED_VIEW = CommentCreationView.IN_SCHEMA_DEF_NO_COMMANDS
+    adapter.with_settings = lambda **kwargs: adapter  # type: ignore
+    create_view_mock = mocker.patch.object(adapter, "create_view")
+    alter_view_comments_mock = mocker.patch.object(adapter, "alter_view_comments")
+    get_column_comments_to_update_mock = mocker.patch.object(
+        adapter, "get_column_comments_to_update"
+    )
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.base.EngineAdapter.get_data_objects",
+        return_value=[
+            DataObject(
+                schema="sqlmesh__test_schema",
+                name=f"test_schema__test_model__{snapshot.version}",
+                type=DataObjectType.MATERIALIZED_VIEW,
+            )
+        ],
+    )
+
+    evaluator = SnapshotEvaluator(adapter)
+    evaluator.migrate([snapshot], {})
+
+    create_view_mock.assert_called_once()
+    create_view_args, create_view_kwargs = create_view_mock.call_args
+    assert (
+        create_view_args[0] == f"sqlmesh__test_schema.test_schema__test_model__{snapshot.version}"
+    )
+    assert create_view_args[1].sql() == 'SELECT "c" AS "c", "a" AS "a" FROM "tbl" AS "tbl"'
+    assert create_view_args[2] == model.columns_to_types
+    assert create_view_kwargs == {
+        "materialized": True,
+        "view_properties": {},
+        "table_description": "my_description",
+        "column_descriptions": {"c": "new c description", "a": "new a description"},
+    }
+    alter_view_comments_mock.assert_not_called()
+    get_column_comments_to_update_mock.assert_not_called()
 
 
 def test_migrate_snapshot_data_object_type_mismatch(

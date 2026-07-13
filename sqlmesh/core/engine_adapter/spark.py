@@ -551,7 +551,12 @@ class SparkEngineAdapter(
         truncated_comment = self._truncate_column_comment(column_comment)
         comment_sql = exp.Literal.string(truncated_comment).sql(dialect=self.dialect)
 
-        return f"ALTER TABLE {table_sql} ALTER COLUMN {column_sql} COMMENT {comment_sql}"
+        alter_table_kind_statement = self._get_alter_table_kind_statement(table_kind)
+        return f"{alter_table_kind_statement} {table_sql} ALTER COLUMN {column_sql} COMMENT {comment_sql}"
+
+    def _get_alter_table_kind_statement(self, table_kind: str) -> str:
+        # FIXME: probably this should be f"ALTER {table_kind}" instead
+        return "ALTER TABLE"
 
     @classmethod
     def _wap_branch_name(cls, wap_id: str) -> str:
