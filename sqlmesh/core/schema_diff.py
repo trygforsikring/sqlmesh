@@ -875,3 +875,24 @@ def get_schema_differ(
 
 def _get_name_and_type(struct: exp.ColumnDef) -> t.Tuple[exp.Identifier, exp.DataType]:
     return struct.this, struct.args["kind"]
+
+
+def column_comments_to_update(
+    current: t.Dict[str, t.Optional[str]],
+    new: t.Dict[str, str],
+) -> t.Dict[str, str]:
+    """
+    Compute the new column comments that are missing or different in `current`.
+
+    Only keys present in `new` are included, and only when the current value for that key
+    differs.
+    """
+    result: t.Dict[str, str] = {}
+
+    for key, new_val in new.items():
+        current_val = current.get(key)
+
+        if current_val != new_val:
+            result[key] = new_val
+
+    return result

@@ -39,7 +39,7 @@ from sqlmesh.core.engine_adapter.shared import (
     set_catalog,
 )
 from sqlmesh.core.model.kind import TimeColumn
-from sqlmesh.core.schema_diff import SchemaDiffer, TableAlterOperation
+from sqlmesh.core.schema_diff import SchemaDiffer, TableAlterOperation, column_comments_to_update
 from sqlmesh.core.snapshot.execution_tracker import QueryExecutionTracker
 from sqlmesh.utils import (
     CorrelationId,
@@ -101,6 +101,7 @@ class EngineAdapter:
     SUPPORTS_INDEXES = False
     COMMENT_CREATION_TABLE = CommentCreationTable.IN_SCHEMA_DEF_CTAS
     COMMENT_CREATION_VIEW = CommentCreationView.IN_SCHEMA_DEF_AND_COMMANDS
+    COMMENT_CREATION_MATERIALIZED_VIEW = CommentCreationView.IN_SCHEMA_DEF_AND_COMMANDS
     MAX_TABLE_COMMENT_LENGTH: t.Optional[int] = None
     MAX_COLUMN_COMMENT_LENGTH: t.Optional[int] = None
     INSERT_OVERWRITE_STRATEGY = InsertOverwriteStrategy.DELETE_INSERT
@@ -1180,6 +1181,19 @@ class EngineAdapter:
             ),
         )
 
+    def get_column_comments_to_update(
+        self, current_table_name: TableName, new_comments: t.Dict[str, str]
+    ) -> t.Dict[str, str]:
+        """
+        Fetches current column comments and returns the new comments that need updating.
+        """
+        current_comments = self.columns_with_comments(current_table_name)
+        truncated_new_comments = {
+            column: self._truncate_column_comment(comment)
+            for column, comment in new_comments.items()
+        }
+        return column_comments_to_update(current_comments, truncated_new_comments)
+
     def alter_table(
         self,
         alter_expressions: t.Union[t.List[exp.Alter], t.List[TableAlterOperation]],
@@ -1376,6 +1390,27 @@ class EngineAdapter:
         ):
             self._create_column_comments(view_name, column_descriptions, "VIEW", materialized)
 
+    def alter_view_comments(
+        self,
+        view_name: TableName,
+        materialized: bool = False,
+        table_description: t.Optional[str] = None,
+        column_descriptions: t.Optional[t.Dict[str, str]] = None,
+    ) -> None:
+        """Update existing view
+
+        Args:
+            view_name: The view name.
+            materialized: Whether it is a materialized view. Only used for engines that support this feature.
+            table_description: Optional table description from MODEL DDL.
+            column_descriptions: Optional column descriptions from model query.
+        """
+        if self.comments_enabled:
+            if table_description is not None:
+                self._create_table_comment(view_name, table_description, "VIEW")
+            if column_descriptions:
+                self._create_column_comments(view_name, column_descriptions, "VIEW", materialized)
+
     @set_catalog()
     def create_schema(
         self,
@@ -1479,6 +1514,25 @@ class EngineAdapter:
                 describe_output,
             )
             if column_name and column_name.strip() and column_type and column_type.strip()
+        }
+
+    def columns_with_comments(
+        self, table_name: TableName, include_pseudo_columns: bool = False
+    ) -> t.Dict[str, t.Optional[str]]:
+        """
+        Fetches column names and comments for the target table.
+
+        """
+        self.execute(exp.Describe(this=exp.to_table(table_name), kind="TABLE"))
+        describe_output = self.cursor.fetchall()
+
+        return {
+            column_name: comment
+            for column_name, _, comment, *_ in itertools.takewhile(
+                lambda t: not t[0].startswith("#"),
+                describe_output,
+            )
+            if column_name and column_name.strip()
         }
 
     def table_exists(self, table_name: TableName) -> bool:
@@ -3000,15 +3054,21 @@ class EngineAdapter:
         materialized_view: bool = False,
     ) -> None:
         table = exp.to_table(table_name)
+        effective_table_kind = self._get_effective_table_kind(table_kind, materialized_view)
 
         for col, comment in column_comments.items():
             try:
-                self.execute(self._build_create_comment_column_exp(table, col, comment, table_kind))
+                self.execute(
+                    self._build_create_comment_column_exp(table, col, comment, effective_table_kind)
+                )
             except Exception:
                 logger.warning(
                     f"Column comments for column '{col}' in table '{table.alias_or_name}' not registered - this may be due to limited permissions",
                     exc_info=True,
                 )
+
+    def _get_effective_table_kind(self, table_kind: str, materialized_view: bool) -> str:
+        return table_kind
 
     def _create_table_like(
         self,

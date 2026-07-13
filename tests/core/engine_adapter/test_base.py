@@ -707,6 +707,64 @@ def test_comments(make_mocked_engine_adapter: t.Callable, mocker: MockerFixture)
     ]
 
 
+def test_get_column_comments_to_update_truncates_new_comments(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+    adapter.MAX_COLUMN_COMMENT_LENGTH = 3
+    mocker.patch.object(
+        adapter,
+        "columns_with_comments",
+        return_value={"a": "abc", "b": "def", "c": "removed"},
+    )
+
+    assert adapter.get_column_comments_to_update(
+        "test_table",
+        {"a": "abcd", "b": "deg", "d": "new comment"},
+    ) == {"b": "deg", "d": "new"}
+
+
+def test_get_column_comments_to_update_ignores_current_comments_missing_from_new_comments(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+    mocker.patch.object(
+        adapter,
+        "columns_with_comments",
+        return_value={"a": None, "b": "removed", "c": ""},
+    )
+
+    assert adapter.get_column_comments_to_update("test_table", {}) == {}
+
+
+def test_alter_view_comments_ignores_missing_table_description(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+
+    adapter.alter_view_comments(
+        "test_view",
+        table_description=None,
+        column_descriptions={"a": "a description"},
+    )
+
+    assert to_sql_calls(adapter) == [
+        """COMMENT ON COLUMN "test_view"."a" IS 'a description'""",
+    ]
+
+
+def test_alter_view_comments_can_clear_table_description(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+
+    adapter.alter_view_comments("test_view", table_description="")
+
+    assert to_sql_calls(adapter) == [
+        """COMMENT ON VIEW "test_view" IS ''""",
+    ]
+
+
 @pytest.mark.parametrize(
     "schema_differ_config, current_table, target_table, expected_final_structure, expected",
     [

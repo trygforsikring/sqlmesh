@@ -556,6 +556,32 @@ def test_regular_view_with_column_comments(
     ]
 
 
+def test_alter_materialized_view_comments(
+    mocker: MockFixture, make_mocked_engine_adapter: t.Callable
+):
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.set_current_catalog"
+    )
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+    mocker.patch.object(adapter, "get_current_catalog", return_value="test_catalog")
+
+    adapter.alter_view_comments(
+        "test_view",
+        materialized=True,
+        table_description="view description",
+        column_descriptions={
+            "a": "column a description",
+            "b": "",
+        },
+    )
+
+    assert to_sql_calls(adapter) == [
+        "COMMENT ON VIEW `test_view` IS 'view description'",
+        "ALTER MATERIALIZED VIEW `test_view` ALTER COLUMN `a` COMMENT 'column a description'",
+        "ALTER MATERIALIZED VIEW `test_view` ALTER COLUMN `b` COMMENT ''",
+    ]
+
+
 def test_create_table_clustered_by(mocker: MockFixture, make_mocked_engine_adapter: t.Callable):
     mocker.patch(
         "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.set_current_catalog"
