@@ -428,18 +428,22 @@ class DatabricksEngineAdapter(SparkEngineAdapter, GrantsFromInfoSchemaMixin):
 
                 new_create_sql = create_sql[:idx] + refresh_policy_clause + create_sql[idx:]
 
-                self.execute(new_create_sql)
+                self._execute_create_materialized_view(new_create_sql)
             else:
-                self.execute(
-                    exp.Create(
-                        this=schema,
-                        kind="VIEW",
-                        replace=replace,
-                        expression=query,
-                        **create_kwargs,
-                    ),
-                    quote_identifiers=self.QUOTE_IDENTIFIERS_IN_VIEWS,
+                create_expr = exp.Create(
+                    this=schema,
+                    kind="VIEW",
+                    replace=replace,
+                    expression=query,
+                    **create_kwargs,
                 )
+                if materialized:
+                    self._execute_create_materialized_view(
+                        create_expr,
+                        quote_identifiers=self.QUOTE_IDENTIFIERS_IN_VIEWS,
+                    )
+                else:
+                    self.execute(create_expr, quote_identifiers=self.QUOTE_IDENTIFIERS_IN_VIEWS)
 
         self._clear_data_object_cache(view_name)
 
@@ -482,6 +486,16 @@ class DatabricksEngineAdapter(SparkEngineAdapter, GrantsFromInfoSchemaMixin):
                 return value.upper()
         return None
 
+    def _execute_create_materialized_view(
+        self,
+        expression: t.Union[str, exp.Create],
+        **execute_kwargs: t.Any,
+    ) -> None:
+        try:
+            self.execute(expression, **execute_kwargs)
+        finally:
+            self._close_active_cursor()
+
     def _execute(self, sql: str, track_rows_processed: bool = False, **kwargs: t.Any) -> None:
         query_tags = self._connection_pool.get_attribute("query_tags")
         if (
@@ -492,6 +506,11 @@ class DatabricksEngineAdapter(SparkEngineAdapter, GrantsFromInfoSchemaMixin):
             kwargs["query_tags"] = query_tags
 
         return super()._execute(sql, track_rows_processed, **kwargs)
+
+    def _close_active_cursor(self) -> None:
+        if self._is_databricks_sql_connector_connection:
+            logger.info("Closing Databricks cursor after creating materialized view")
+            self._connection_pool.close_cursor()
 
     def _df_to_source_queries(
         self,
