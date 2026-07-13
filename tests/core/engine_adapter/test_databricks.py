@@ -503,6 +503,7 @@ def test_materialized_view_refresh_policy(
         "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.set_current_catalog"
     )
     adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+    cursor = adapter.cursor
 
     adapter.create_view(
         "test_table",
@@ -513,9 +514,58 @@ def test_materialized_view_refresh_policy(
         },
     )
 
-    assert to_sql_calls(adapter) == [
-        "CREATE OR REPLACE MATERIALIZED VIEW `test_table` REFRESH POLICY INCREMENTAL STRICT AS SELECT 1",
-    ]
+    cursor.execute.assert_called_once_with(
+        "CREATE OR REPLACE MATERIALIZED VIEW `test_table` REFRESH POLICY INCREMENTAL STRICT AS SELECT 1"
+    )
+    cursor.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("replace", "expected_sql"),
+    [
+        (False, "CREATE MATERIALIZED VIEW `test_table` AS SELECT 1"),
+        (True, "CREATE OR REPLACE MATERIALIZED VIEW `test_table` AS SELECT 1"),
+    ],
+)
+def test_create_materialized_view_closes_cursor(
+    make_mocked_engine_adapter: t.Callable,
+    replace: bool,
+    expected_sql: str,
+):
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+    cursor = adapter.cursor
+
+    adapter.create_view("test_table", parse_one("SELECT 1"), materialized=True, replace=replace)
+
+    cursor.execute.assert_called_once_with(expected_sql)
+    cursor.close.assert_called_once()
+
+
+def test_create_view_does_not_close_cursor(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+    cursor = adapter.cursor
+
+    adapter.create_view("test_view", parse_one("SELECT 1"))
+
+    cursor.close.assert_not_called()
+
+
+def test_create_materialized_view_does_not_close_spark_engine_adapter_cursor(
+    mocker: MockFixture, make_mocked_engine_adapter: t.Callable
+):
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+    spark_engine_adapter = mocker.Mock()
+    spark_cursor = mocker.Mock()
+    spark_engine_adapter.cursor = spark_cursor
+    adapter._spark_engine_adapter = spark_engine_adapter
+    adapter._connection_pool.set_attribute("use_spark_engine_adapter", True)
+
+    adapter.create_view("test_table", parse_one("SELECT 1"), materialized=True)
+
+    spark_cursor.execute.assert_called_once_with(
+        "CREATE OR REPLACE MATERIALIZED VIEW `test_table` AS SELECT 1"
+    )
+    spark_cursor.close.assert_not_called()
 
 
 def test_materialized_view_with_column_comments(
