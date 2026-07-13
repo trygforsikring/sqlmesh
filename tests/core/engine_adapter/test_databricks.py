@@ -496,6 +496,28 @@ def test_materialized_view_properties(mocker: MockFixture, make_mocked_engine_ad
     ]
 
 
+def test_materialized_view_refresh_policy(
+    mocker: MockFixture, make_mocked_engine_adapter: t.Callable
+):
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.set_current_catalog"
+    )
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+
+    adapter.create_view(
+        "test_table",
+        parse_one("SELECT 1"),
+        materialized=True,
+        view_properties={
+            "REFRESH_POLICY": exp.Literal.string("INCREMENTAL STRICT"),
+        },
+    )
+
+    assert to_sql_calls(adapter) == [
+        "CREATE OR REPLACE MATERIALIZED VIEW `test_table` REFRESH POLICY INCREMENTAL STRICT AS SELECT 1",
+    ]
+
+
 def test_materialized_view_with_column_comments(
     mocker: MockFixture, make_mocked_engine_adapter: t.Callable
 ):
@@ -523,6 +545,67 @@ def test_materialized_view_with_column_comments(
     # Databricks requires column types when column comments are present in materialized views
     assert sql_calls == [
         "CREATE OR REPLACE MATERIALIZED VIEW `test_view` (`a` INT COMMENT 'column a description', `b` STRING COMMENT 'column b description') AS SELECT `a`, `b` FROM `source_table`",
+    ]
+
+
+def test_materialized_view_with_column_comments_for_subset_of_columns(
+    mocker: MockFixture, make_mocked_engine_adapter: t.Callable
+):
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.set_current_catalog"
+    )
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+    mocker.patch.object(adapter, "get_current_catalog", return_value="test_catalog")
+
+    adapter.create_view(
+        "test_view",
+        parse_one("SELECT a, b FROM source_table"),
+        target_columns_to_types={
+            "a": exp.DataType.build("INT"),
+            "b": exp.DataType.build("STRING"),
+        },
+        materialized=True,
+        column_descriptions={
+            "a": "column a description",
+        },
+    )
+
+    sql_calls = to_sql_calls(adapter)
+    # Databricks requires column types when column comments are present in materialized views
+    assert sql_calls == [
+        "CREATE OR REPLACE MATERIALIZED VIEW `test_view` (`a` INT COMMENT 'column a description', `b` STRING) AS SELECT `a`, `b` FROM `source_table`",
+    ]
+
+
+def test_materialized_view_with_column_comments_and_untyped_columns(
+    mocker: MockFixture, make_mocked_engine_adapter: t.Callable
+):
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.set_current_catalog"
+    )
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+    mocker.patch.object(adapter, "get_current_catalog", return_value="test_catalog")
+
+    adapter.create_view(
+        "test_view",
+        parse_one("SELECT a, b FROM source_table"),
+        target_columns_to_types={
+            "a": exp.DataType.build("INT"),
+            "b": exp.DataType.build("UNKNOWN"),
+            "c": exp.DataType.build("UNKNOWN"),
+        },
+        materialized=True,
+        column_descriptions={
+            "a": "column a description",
+            "b": "column b description",
+        },
+    )
+
+    sql_calls = to_sql_calls(adapter)
+    # Databricks requires column types when column comments are present in materialized views
+    # The following would fail at runtime. The test serves to demonstrate what the CREATE query would look like.
+    assert sql_calls == [
+        "CREATE OR REPLACE MATERIALIZED VIEW `test_view` (`a` INT COMMENT 'column a description', `b` UNKNOWN COMMENT 'column b description', `c` UNKNOWN) AS SELECT `a`, `b` FROM `source_table`",
     ]
 
 

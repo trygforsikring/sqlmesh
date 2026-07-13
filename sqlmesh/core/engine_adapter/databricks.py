@@ -19,15 +19,18 @@ from sqlmesh.core.engine_adapter.spark import SparkEngineAdapter
 from sqlmesh.core.node import IntervalUnit
 from sqlmesh.core.schema_diff import NestedSupport
 from sqlmesh.engines.spark.db_api.spark_session import connection, SparkSessionConnection
+from sqlmesh.utils import get_source_columns_to_types
 from sqlmesh.utils.errors import SQLMeshError, MissingDefaultCatalogError
 
 if t.TYPE_CHECKING:
     import pandas as pd
 
     from sqlmesh.core._typing import SchemaName, TableName, SessionProperties
-    from sqlmesh.core.engine_adapter._typing import DF, PySparkSession, Query
+    from sqlmesh.core.engine_adapter._typing import DF, PySparkSession, Query, QueryOrDF
 
 logger = logging.getLogger(__name__)
+
+KEY_FOR_REFRESH_POLICY = "REFRESH_POLICY"
 
 
 def _query_tags(
@@ -229,6 +232,255 @@ class DatabricksEngineAdapter(SparkEngineAdapter, GrantsFromInfoSchemaMixin):
     def _end_session(self) -> None:
         self._connection_pool.set_attribute("query_tags", None)
         self._connection_pool.set_attribute("use_spark_engine_adapter", False)
+
+    def create_view(
+        self,
+        view_name: TableName,
+        query_or_df: QueryOrDF,
+        target_columns_to_types: t.Optional[t.Dict[str, exp.DataType]] = None,
+        replace: bool = True,
+        materialized: bool = False,
+        materialized_properties: t.Optional[t.Dict[str, t.Any]] = None,
+        table_description: t.Optional[str] = None,
+        column_descriptions: t.Optional[t.Dict[str, str]] = None,
+        view_properties: t.Optional[t.Dict[str, exp.Expr]] = None,
+        source_columns: t.Optional[t.List[str]] = None,
+        **create_kwargs: t.Any,
+    ) -> None:
+        """Create a view with a query or dataframe.
+
+        THIS METHOD IS A SLIGHTLY MODIFIED COPY OF EngineAdapter.create_view().
+            - Supports creating MVs with a REFRESH POLICY
+
+        If a dataframe is passed in, it will be converted into a literal values statement.
+        This should only be done if the dataframe is very small!
+
+        Args:
+            view_name: The view name.
+            query_or_df: A query or dataframe.
+            target_columns_to_types: Columns to use in the view statement.
+            replace: Whether or not to replace an existing view defaults to True.
+            materialized: Whether to create a a materialized view. Only used for engines that support this feature.
+            materialized_properties: Optional materialized view properties to add to the view.
+            table_description: Optional table description from MODEL DDL.
+            column_descriptions: Optional column descriptions from model query.
+            view_properties: Optional view properties to add to the view.
+            create_kwargs: Additional kwargs to pass into the Create expression
+        """
+        import pandas as pd
+
+        if materialized_properties and not materialized:
+            raise SQLMeshError("Materialized properties are only supported for materialized views")
+
+        query_or_df = self._native_df_to_pandas_df(query_or_df)
+
+        if isinstance(query_or_df, pd.DataFrame):
+            values: t.List[t.Tuple[t.Any, ...]] = list(
+                query_or_df.itertuples(index=False, name=None)
+            )
+            target_columns_to_types, source_columns = self._columns_to_types(
+                query_or_df, target_columns_to_types, source_columns
+            )
+            if not target_columns_to_types:
+                raise SQLMeshError("columns_to_types must be provided for dataframes")
+            source_columns_to_types = get_source_columns_to_types(
+                target_columns_to_types, source_columns
+            )
+            query_or_df = self._values_to_sql(
+                values,
+                source_columns_to_types,
+                batch_start=0,
+                batch_end=len(values),
+            )
+
+        source_queries, target_columns_to_types = self._get_source_queries_and_columns_to_types(
+            query_or_df,
+            target_columns_to_types,
+            batch_size=0,
+            target_table=view_name,
+            source_columns=source_columns,
+        )
+        if len(source_queries) != 1:
+            raise SQLMeshError("Only one source query is supported for creating views")
+
+        schema: t.Union[exp.Table, exp.Schema] = exp.to_table(view_name)
+        if target_columns_to_types:
+            schema = self._build_schema_exp(
+                exp.to_table(view_name),
+                target_columns_to_types,
+                column_descriptions,
+                is_view=True,
+                materialized=materialized,
+            )
+
+        properties = create_kwargs.pop("properties", None)
+        if not properties:
+            properties = exp.Properties(expressions=[])
+
+        # DBx fix for enabling the REFRESH POLICY clause.
+        # It is inferred from the model's physical properties if this refresh policy should be used.
+        refresh_policy = None
+        if view_properties and materialized:
+            refresh_policy = self._pop_refresh_policy_from_properties(self.dialect, view_properties)
+
+        if view_properties:
+            table_type = self._pop_creatable_type_from_properties(view_properties)
+            if table_type:
+                properties.append("expressions", table_type)
+
+        if materialized and self.SUPPORTS_MATERIALIZED_VIEWS:
+            properties.append("expressions", exp.MaterializedProperty())
+
+            if not self.SUPPORTS_MATERIALIZED_VIEW_SCHEMA and isinstance(schema, exp.Schema):
+                schema = schema.this
+
+        if not self.SUPPORTS_VIEW_SCHEMA and isinstance(schema, exp.Schema):
+            schema = schema.this
+
+        if materialized_properties:
+            partitioned_by = materialized_properties.pop("partitioned_by", None)
+            clustered_by = materialized_properties.pop("clustered_by", None)
+            if (
+                partitioned_by
+                and (
+                    partitioned_by_prop := self._build_partitioned_by_exp(
+                        partitioned_by, **materialized_properties
+                    )
+                )
+                is not None
+            ):
+                materialized_properties["catalog_name"] = exp.to_table(view_name).catalog
+                properties.append("expressions", partitioned_by_prop)
+            if (
+                clustered_by
+                and (
+                    clustered_by_prop := self._build_clustered_by_exp(
+                        clustered_by, **materialized_properties
+                    )
+                )
+                is not None
+            ):
+                properties.append("expressions", clustered_by_prop)
+
+        create_view_properties = self._build_view_properties_exp(
+            view_properties,
+            (
+                table_description
+                if self.COMMENT_CREATION_VIEW.supports_schema_def and self.comments_enabled
+                else None
+            ),
+            physical_cluster=create_kwargs.pop("physical_cluster", None),
+        )
+        if create_view_properties:
+            for view_property in create_view_properties.expressions:
+                # Small hack to make sure SECURE goes at the beginning before materialized as required by Snowflake
+                if isinstance(view_property, exp.SecureProperty):
+                    properties.set("expressions", view_property, index=0, overwrite=False)
+                else:
+                    properties.append("expressions", view_property)
+
+        if properties.expressions:
+            create_kwargs["properties"] = properties
+
+        if replace:
+            self.drop_data_object_on_type_mismatch(
+                self.get_data_object(view_name),
+                DataObjectType.VIEW if not materialized else DataObjectType.MATERIALIZED_VIEW,
+            )
+
+        with source_queries[0] as query:
+            # DBx fix for enabling the REFRESH POLICY clause.
+            # If this refresh policy is to be used, it needs to be included in the CREATE statement.
+            if refresh_policy:
+                refresh_policy_clause = f"REFRESH POLICY {refresh_policy} "
+
+                # Composing the create query, initially without the REFRESH POLICY clause
+                # and then adding it to the CREATE MATERIALIZED VIEW statement right before the SELECT query.
+                # This is necessary because the REFRESH POLICY clause is unknown to SQLGlot.
+                # As part of rewriting the query we also need to deal with quoting of identifiers
+                # since EngineAdapter.execute() only handles this for SQLGlot expressions.
+
+                create_expr = exp.Create(
+                    this=schema,
+                    kind="VIEW",
+                    replace=replace,
+                    expression=query,
+                    **create_kwargs,
+                )
+
+                # The following is needed to transpile other physical properties (like TBLPROPERTIES) correctly.
+                # It's a copy of a fragment in EngineAdapter.execute() that will be bypassed below
+                # by passing a SQL string instead of a SQLGlot expression.
+                if isinstance(create_expr, exp.Expr):
+                    self._check_identifier_length(query)
+                    create_sql = self._to_sql(create_expr, quote=self.QUOTE_IDENTIFIERS_IN_VIEWS)
+                else:
+                    create_sql = t.cast(str, create_sql)
+
+                query_sql = self._to_sql(query, quote=self.QUOTE_IDENTIFIERS_IN_VIEWS)
+
+                idx = create_sql.find("AS " + query_sql)
+                if idx == -1:
+                    raise SQLMeshError(
+                        f"""Unable to inject REFRESH POLICY into CREATE MATERIALIZED VIEW statement.\n
+                        Could not find query SQL in generated CREATE statement: {create_sql}"""
+                    )
+
+                new_create_sql = create_sql[:idx] + refresh_policy_clause + create_sql[idx:]
+
+                self.execute(new_create_sql)
+            else:
+                self.execute(
+                    exp.Create(
+                        this=schema,
+                        kind="VIEW",
+                        replace=replace,
+                        expression=query,
+                        **create_kwargs,
+                    ),
+                    quote_identifiers=self.QUOTE_IDENTIFIERS_IN_VIEWS,
+                )
+
+        self._clear_data_object_cache(view_name)
+
+        # Register table comment with commands if the engine doesn't support doing it in CREATE
+        if (
+            table_description
+            and self.COMMENT_CREATION_VIEW.is_comment_command_only
+            and self.comments_enabled
+        ):
+            self._create_table_comment(view_name, table_description, "VIEW")
+        # Register column comments with commands if the engine doesn't support doing it in
+        # CREATE or we couldn't do it in the CREATE schema definition because we don't have
+        # columns_to_types
+        if (
+            column_descriptions
+            and (
+                self.COMMENT_CREATION_VIEW.is_comment_command_only
+                or (
+                    self.COMMENT_CREATION_VIEW.is_in_schema_def_and_commands
+                    and not target_columns_to_types
+                )
+            )
+            and self.comments_enabled
+        ):
+            self._create_column_comments(view_name, column_descriptions, "VIEW", materialized)
+
+    @staticmethod
+    def _pop_refresh_policy_from_properties(
+        dialect: str,
+        properties: t.Dict[str, exp.Expr],
+    ) -> t.Optional[str]:
+        for key in list(properties.keys()):
+            upper_key = key.upper()
+            if upper_key == KEY_FOR_REFRESH_POLICY:
+                value = properties.pop(key).name
+                if value is None:
+                    raise ValueError(
+                        f"Value {value} for property '{upper_key}' should not be None."
+                    )
+                return value.upper()
+        return None
 
     def _execute(self, sql: str, track_rows_processed: bool = False, **kwargs: t.Any) -> None:
         query_tags = self._connection_pool.get_attribute("query_tags")
