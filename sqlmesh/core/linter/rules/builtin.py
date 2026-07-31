@@ -293,6 +293,12 @@ class NoAmbiguousProjections(Rule):
     """All projections in a model must have unique & inferrable names or explicit aliases."""
 
     def check_model(self, model: Model) -> t.Optional[RuleViolation]:
+        if isinstance(model, SqlModel) and model._query_facts is not None:
+            violation_msg = model._query_facts["lint_violations"].get(self.name)
+            if violation_msg:
+                return self.violation(violation_msg)
+            return None
+
         query = model.render_query()
         if query is None:
             return None

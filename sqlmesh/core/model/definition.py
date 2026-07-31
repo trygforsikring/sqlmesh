@@ -64,12 +64,11 @@ from sqlmesh.utils.metaprogramming import (
 if t.TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
     from sqlmesh.core.node import _Node
-    from sqlmesh.core._typing import Self, TableName, SessionProperties
+    from sqlmesh.core._typing import RendererViolations, Self, TableName, SessionProperties
     from sqlmesh.core.context import ExecutionContext
     from sqlmesh.core.engine_adapter import EngineAdapter
     from sqlmesh.core.engine_adapter._typing import QueryOrDF
     from sqlmesh.core.engine_adapter.shared import DataObjectType
-    from sqlmesh.core.linter.rule import Rule
     from sqlmesh.core.snapshot import DeployabilityIndex, Node, Snapshot
     from sqlmesh.utils.jinja import MacroReference
 
@@ -94,6 +93,13 @@ CRON_SHORTCUTS = {
     "@yearly",
     "@annually",
 }
+
+
+class QueryFacts(t.TypedDict, total=False):
+    rendered: bool
+    projection_count: int
+    depends_on_self: bool
+    lint_violations: t.Dict[str, str]
 
 
 class _Model(ModelMeta, frozen=True):
@@ -1349,7 +1355,7 @@ class _Model(ModelMeta, frozen=True):
         }
 
     @property
-    def violated_rules_for_query(self) -> t.Dict[type[Rule], t.Any]:
+    def violated_rules_for_query(self) -> RendererViolations:
         return {}
 
 
@@ -1367,6 +1373,32 @@ class SqlModel(_Model):
     source_type: t.Literal["sql"] = "sql"
 
     _columns_to_types: t.Optional[t.Dict[str, exp.DataType]] = None
+    _query_facts: t.Optional[QueryFacts] = None
+    _cached_renderer_violations: t.Optional[RendererViolations] = None
+    _cached_query_metadata_loaded: bool = False
+
+    def set_cached_query_metadata(
+        self,
+        facts: t.Optional[QueryFacts],
+        renderer_violations: t.Optional[RendererViolations] = None,
+        columns_to_types: t.Optional[t.Dict[str, str]] = None,
+        column_descriptions: t.Optional[t.Dict[str, str]] = None,
+    ) -> None:
+        if columns_to_types is not None:
+            self._columns_to_types = {
+                column: exp.DataType.build(dtype, dialect=self.dialect)
+                for column, dtype in columns_to_types.items()
+            }
+        if column_descriptions is not None and self.column_descriptions_ is None:
+            self.__dict__["column_descriptions"] = column_descriptions
+        self._query_facts = facts
+        self._cached_renderer_violations = renderer_violations
+        self._cached_query_metadata_loaded = True
+
+    @property
+    def has_cached_query_metadata(self) -> bool:
+        """Whether the optimized query metadata has been hydrated from cache."""
+        return self._cached_query_metadata_loaded
 
     def __getstate__(self) -> t.Dict[t.Any, t.Any]:
         state = super().__getstate__()
@@ -1376,6 +1408,9 @@ class SqlModel(_Model):
         state["__dict__"].pop("column_descriptions", None)
         private = state[PRIVATE_FIELDS]
         private["_columns_to_types"] = None
+        private["_query_facts"] = None
+        private["_cached_renderer_violations"] = None
+        private["_cached_query_metadata_loaded"] = False
         return state
 
     def copy(self, **kwargs: t.Any) -> Self:
@@ -1383,6 +1418,9 @@ class SqlModel(_Model):
         model.__dict__.pop("_query_renderer", None)
         model.__dict__.pop("column_descriptions", None)
         model._columns_to_types = None
+        model._query_facts = None
+        model._cached_renderer_violations = None
+        model._cached_query_metadata_loaded = False
         if kwargs.get("update", {}).keys() & {"depends_on_", "query"}:
             model._full_depends_on = None
         return model
@@ -1455,36 +1493,20 @@ class SqlModel(_Model):
     def columns_to_types(self) -> t.Optional[t.Dict[str, exp.DataType]]:
         if self.columns_to_types_ is not None:
             self._columns_to_types = self.columns_to_types_
-        elif self._columns_to_types is None:
+        if self._columns_to_types is None:
             try:
                 query = self._query_renderer.render()
             except Exception:
                 logger.exception("Failed to render query for model %s", self.fqn)
                 return None
-
             if query is None:
                 return None
-
-            unknown = exp.DataType.build("unknown")
-
-            columns_to_types = {}
-            for select in query.selects:
-                output_name = select.output_name
-
-                # If model validation is disabled, we cannot assume that projections
-                # will have inferrable output names or even that they will be unique
-                if not output_name or output_name in columns_to_types:
-                    return None
-
-                # copy data type because it is used in the engine to build CTAS and other queries
-                # this can change the parent which will mess up the diffing algo
-                columns_to_types[output_name] = (select.type or unknown).copy()
-
-            self._columns_to_types = columns_to_types
+            self._columns_to_types = extract_columns_to_types(query)
+            if self._columns_to_types is None:
+                return None
 
         if "*" in self._columns_to_types:
             return None
-
         return {**self._columns_to_types, **self.managed_columns}
 
     @cached_property
@@ -1512,26 +1534,42 @@ class SqlModel(_Model):
 
     def _on_mapping_schema_set(self) -> None:
         self._columns_to_types = None
+        self._query_facts = None
+        self._cached_renderer_violations = None
+        self._cached_query_metadata_loaded = False
         self._query_renderer.update_schema(self.mapping_schema)
 
     def validate_definition(self) -> None:
-        query = self._query_renderer.render()
-        if query is None:
-            if self.depends_on_ is None:
-                raise_config_error(
-                    "Dependencies must be provided explicitly for models that can be rendered only at runtime",
-                    self._path,
-                )
-            return
+        if self._query_facts is not None:
+            if not self._query_facts["rendered"]:
+                if self.depends_on_ is None:
+                    raise_config_error(
+                        "Dependencies must be provided explicitly for models that can be rendered only at runtime",
+                        self._path,
+                    )
+                return
+            projection_count = self._query_facts["projection_count"]
+            depends_on_self = self._query_facts["depends_on_self"]
+        else:
+            query = self._query_renderer.render()
+            if query is None:
+                if self.depends_on_ is None:
+                    raise_config_error(
+                        "Dependencies must be provided explicitly for models that can be rendered only at runtime",
+                        self._path,
+                    )
+                return
 
-        if not isinstance(query, exp.Query):
-            raise_config_error("Missing SELECT query in the model definition", self._path)
+            if not isinstance(query, exp.Query):
+                raise_config_error("Missing SELECT query in the model definition", self._path)
 
-        projection_list = query.selects
-        if not projection_list:
+            projection_count = len(query.selects)
+            depends_on_self = self.depends_on_self
+
+        if not projection_count:
             raise_config_error("Query missing select statements", self._path)
 
-        if self.depends_on_self and not self.annotated:
+        if depends_on_self and not self.annotated:
             raise_config_error(
                 "Self-referencing models require inferrable column types. There are three options available to mitigate this issue: add explicit types to all projections in the outermost SELECT statement, leverage external models (https://sqlmesh.readthedocs.io/en/stable/concepts/models/external_models/), or use the `columns` model attribute (https://sqlmesh.readthedocs.io/en/stable/concepts/models/overview/#columns).",
                 self._path,
@@ -1644,7 +1682,9 @@ class SqlModel(_Model):
         return [*super()._additional_metadata, self.query_.sql]
 
     @property
-    def violated_rules_for_query(self) -> t.Dict[type[Rule], t.Any]:
+    def violated_rules_for_query(self) -> RendererViolations:
+        if self.has_cached_query_metadata and self._cached_renderer_violations is not None:
+            return self._cached_renderer_violations
         self.render_query()
         return self._query_renderer._violated_rules
 
@@ -2857,6 +2897,20 @@ def _list_of_calls_to_exp(value: t.List[t.Tuple[str, t.Dict[str, t.Any]]]) -> ex
             for v in value
         ]
     )
+
+
+def extract_columns_to_types(query: exp.Query) -> t.Optional[t.Dict[str, exp.DataType]]:
+    """Extracts column names to types from a rendered (optimized) query's projections."""
+    unknown = exp.DataType.build("unknown")
+    columns_to_types: t.Dict[str, exp.DataType] = {}
+    for select in query.selects:
+        output_name = select.output_name
+        if not output_name or output_name in columns_to_types:
+            return None
+        # copy data type because it is used in the engine to build CTAS and other
+        # queries; this can change the parent which will mess up the diffing algo
+        columns_to_types[output_name] = (select.type or unknown).copy()
+    return columns_to_types
 
 
 def _is_projection(expr: exp.Expr) -> bool:
