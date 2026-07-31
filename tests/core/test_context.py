@@ -98,6 +98,16 @@ def test_config_parameter(copy_to_temp_path: t.Callable):
     assert context.config.project == "test_project"
 
 
+def test_project_scope_state_is_opt_in():
+    config = Config(project="test_project")
+
+    context = Context(config=config, load=False)
+    assert context.sync_projects == set()
+
+    context = Context(config=config, load=False, project_scope_state=True)
+    assert context.sync_projects == {"test_project"}
+
+
 def test_generate_table_name_in_dialect(mocker: MockerFixture):
     context = Context(config=Config(model_defaults=ModelDefaultsConfig(dialect="bigquery")))
     mocker.patch(

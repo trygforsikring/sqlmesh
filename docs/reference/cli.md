@@ -15,6 +15,9 @@ Options:
   --debug              Enable debug mode.
   --log-to-stdout      Display logs in stdout.
   --log-file-dir TEXT  The directory to write log files to.
+  --project-scope-state / --no-project-scope-state
+                       Limit remote state environment reads to loaded projects
+                       and their dependencies.
   --help               Show this message and exit.
 
 Commands:

@@ -17,12 +17,15 @@ adapter to read and write state to the underlying data store.
 from __future__ import annotations
 
 import contextlib
+from collections import Counter
 import logging
+import time
 import typing as t
 from pathlib import Path
 from datetime import datetime
 
 
+from sqlmesh.core import constants as c
 from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.engine_adapter import EngineAdapter
 from sqlmesh.core.environment import Environment, EnvironmentStatements, EnvironmentSummary
@@ -82,6 +85,7 @@ class EngineAdapterStateSync(StateSync):
         schema: The schema to store state metadata in. If None or empty string then no schema is defined
         console: The console to log information to.
         cache_dir: The cache path, used for caching snapshot models.
+        sync_projects: Projects to include when reading environment snapshot references.
     """
 
     def __init__(
@@ -90,6 +94,7 @@ class EngineAdapterStateSync(StateSync):
         schema: t.Optional[str],
         console: t.Optional[Console] = None,
         cache_dir: Path = Path(),
+        sync_projects: t.Optional[t.Collection[str]] = None,
     ):
         self.interval_state = IntervalState(engine_adapter, schema=schema)
         self.environment_state = EnvironmentState(engine_adapter, schema=schema)
@@ -107,6 +112,11 @@ class EngineAdapterStateSync(StateSync):
         self.schema = schema or None
         self.engine_adapter = engine_adapter
         self.console = console or get_console()
+        self.sync_projects = set(sync_projects or [])
+
+    @property
+    def project_scope(self) -> t.Set[str]:
+        return self.sync_projects
 
     @transactional()
     def push_snapshots(self, snapshots: t.Iterable[Snapshot]) -> None:
@@ -339,6 +349,14 @@ class EngineAdapterStateSync(StateSync):
         self.snapshot_state.update_auto_restatements(next_auto_restatement_ts)
 
     def get_environment(self, environment: str) -> t.Optional[Environment]:
+        environment_obj = self.environment_state.get_environment(environment)
+        if environment_obj:
+            environment_obj = self._filter_environment_snapshots_by_project_dependencies(
+                environment_obj
+            )
+        return environment_obj
+
+    def get_environment_unscoped(self, environment: str) -> t.Optional[Environment]:
         return self.environment_state.get_environment(environment)
 
     def get_environment_statements(self, environment: str) -> t.List[EnvironmentStatements]:
@@ -350,7 +368,13 @@ class EngineAdapterStateSync(StateSync):
         Returns:
             A list of all environments.
         """
-        return self.environment_state.get_environments()
+        environments = self.environment_state.get_environments()
+        if self.sync_projects:
+            environments = [
+                self._filter_environment_snapshots_by_project_dependencies(environment)
+                for environment in environments
+            ]
+        return environments
 
     def get_environments_summary(self) -> t.List[EnvironmentSummary]:
         """Fetches all environment names along with expiry datetime.
@@ -359,6 +383,168 @@ class EngineAdapterStateSync(StateSync):
             A list of all environment summaries.
         """
         return self.environment_state.get_environments_summary()
+
+    def _filter_environment_snapshots_by_project_dependencies(
+        self, environment: Environment
+    ) -> Environment:
+        if not self.sync_projects or (environment.name == c.PROD and not environment.finalized_ts):
+            return environment
+
+        snapshots = (
+            self._filter_snapshots_by_project_dependencies(
+                environment.snapshots,
+                log_label=f"environment '{environment.name}'",
+            )
+            or []
+        )
+        previous_finalized_snapshots = self._filter_snapshots_by_project_dependencies(
+            environment.previous_finalized_snapshots,
+            log_label=f"environment '{environment.name}' previous finalized",
+        )
+        promoted_snapshot_ids = environment.promoted_snapshot_ids
+        if promoted_snapshot_ids is not None:
+            snapshot_ids = {snapshot.snapshot_id for snapshot in snapshots}
+            promoted_snapshot_ids = [
+                snapshot_id for snapshot_id in promoted_snapshot_ids if snapshot_id in snapshot_ids
+            ]
+
+        return environment.copy(
+            update={
+                "snapshots_": snapshots,
+                "previous_finalized_snapshots_": previous_finalized_snapshots,
+                "promoted_snapshot_ids_": promoted_snapshot_ids,
+            }
+        )
+
+    def _filter_snapshots_by_project_dependencies(
+        self,
+        snapshots: t.Optional[t.List[SnapshotTableInfo]],
+        log_label: str = "snapshots",
+    ) -> t.Optional[t.List[SnapshotTableInfo]]:
+        filter_start_ts = time.perf_counter()
+
+        if snapshots is None:
+            return None
+
+        if not self.sync_projects:
+            return snapshots
+
+        missing_project_snapshots = [snapshot for snapshot in snapshots if snapshot.project is None]
+        if missing_project_snapshots:
+            self._log_missing_snapshot_projects(log_label, missing_project_snapshots)
+
+        scoped_ids = {
+            snapshot.snapshot_id
+            for snapshot in snapshots
+            if snapshot.project is None or snapshot.project in self.sync_projects
+        }
+
+        if not scoped_ids:
+            return []
+
+        snapshots_by_id = {snapshot.snapshot_id: snapshot for snapshot in snapshots}
+        downstream_by_id: t.Dict[SnapshotId, t.Set[SnapshotId]] = {}
+        for snapshot in snapshots:
+            for parent_id in snapshot.parents:
+                if parent_id in snapshots_by_id:
+                    downstream_by_id.setdefault(parent_id, set()).add(snapshot.snapshot_id)
+
+        def downstream_closure(start_ids: t.Set[SnapshotId]) -> t.Set[SnapshotId]:
+            downstream_ids: t.Set[SnapshotId] = set()
+            pending_ids = list(start_ids)
+
+            while pending_ids:
+                snapshot_id = pending_ids.pop()
+
+                for downstream_id in downstream_by_id.get(snapshot_id, set()):
+                    if downstream_id not in downstream_ids and downstream_id not in start_ids:
+                        downstream_ids.add(downstream_id)
+                        pending_ids.append(downstream_id)
+
+            return downstream_ids
+
+        def upstream_closure(start_ids: t.Set[SnapshotId]) -> t.Set[SnapshotId]:
+            upstream_ids: t.Set[SnapshotId] = set()
+            pending_ids = list(start_ids)
+
+            while pending_ids:
+                snapshot_id = pending_ids.pop()
+                snapshot = snapshots_by_id[snapshot_id]
+
+                for parent_id in snapshot.parents:
+                    if (
+                        parent_id in snapshots_by_id
+                        and parent_id not in upstream_ids
+                        and parent_id not in start_ids
+                    ):
+                        upstream_ids.add(parent_id)
+                        pending_ids.append(parent_id)
+
+            return upstream_ids
+
+        impacted_ids = scoped_ids | downstream_closure(scoped_ids)
+        included_ids = impacted_ids | upstream_closure(impacted_ids)
+
+        filtered_snapshots = [
+            snapshot for snapshot in snapshots if snapshot.snapshot_id in included_ids
+        ]
+        self._log_snapshot_project_counts(
+            log_label,
+            filtered_snapshots,
+            total_count=len(snapshots),
+            elapsed=time.perf_counter() - filter_start_ts,
+        )
+        self._log_snapshot_project_details(log_label, filtered_snapshots)
+        return filtered_snapshots
+
+    def _log_snapshot_project_counts(
+        self,
+        log_label: str,
+        snapshots: t.List[SnapshotTableInfo],
+        total_count: int,
+        elapsed: float,
+    ) -> None:
+        project_counts = Counter(snapshot.project or "<unknown>" for snapshot in snapshots)
+        counts = ", ".join(
+            f"{project}={count}" for project, count in sorted(project_counts.items())
+        )
+        filtered_count = len(snapshots)
+        reduction_percentage = (
+            ((total_count - filtered_count) / total_count) * 100 if total_count else 0
+        )
+        logger.info(
+            "Project-scoped %s snapshots by project: %s; "
+            "scope reduced from %d to %d snapshots (%.1f%% reduction); "
+            "context limited in %.3fs",
+            log_label,
+            counts or "none",
+            total_count,
+            filtered_count,
+            reduction_percentage,
+            elapsed,
+        )
+
+    def _log_snapshot_project_details(
+        self, log_label: str, snapshots: t.List[SnapshotTableInfo]
+    ) -> None:
+        details = ", ".join(
+            f"{snapshot.name} ({snapshot.project or '<unknown>'})" for snapshot in snapshots
+        )
+        logger.debug(
+            "Project-scoped %s snapshot details: %s",
+            log_label,
+            details or "none",
+        )
+
+    def _log_missing_snapshot_projects(
+        self, log_label: str, snapshots: t.List[SnapshotTableInfo]
+    ) -> None:
+        logger.warning(
+            "Project-scoped %s has snapshots with missing project metadata; "
+            "they will be treated as scoped snapshots: %s",
+            log_label,
+            ", ".join(snapshot.name for snapshot in snapshots),
+        )
 
     def get_snapshots(
         self,

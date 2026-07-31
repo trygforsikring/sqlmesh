@@ -97,6 +97,11 @@ def _sqlmesh_version() -> str:
     help="Path to a custom .env file to load environment variables.",
     envvar="SQLMESH_DOTENV_PATH",
 )
+@click.option(
+    "--project-scope-state/--no-project-scope-state",
+    default=None,
+    help="Limit remote state environment reads to loaded projects and their dependencies.",
+)
 @click.pass_context
 @error_handler
 def cli(
@@ -109,6 +114,7 @@ def cli(
     log_to_stdout: bool = False,
     log_file_dir: t.Optional[str] = None,
     dotenv: t.Optional[Path] = None,
+    project_scope_state: t.Optional[bool] = None,
 ) -> None:
     """SQLMesh command line tool."""
     if "--help" in sys.argv:
@@ -148,6 +154,7 @@ def cli(
             gateway=gateway,
             load=load,
             load_state=load_state,
+            project_scope_state=project_scope_state is True,
         )
     except Exception:
         if debug:

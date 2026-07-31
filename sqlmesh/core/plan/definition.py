@@ -253,6 +253,55 @@ class Plan(PydanticModel, frozen=True):
             **self.environment_naming_info.dict(),
         )
 
+    @cached_property
+    def environment_for_record(self) -> Environment:
+        """The environment record to write to state."""
+        environment = self.environment
+
+        snapshots = self.context_diff.snapshots_for_environment
+        promoted_snapshot_ids = environment.promoted_snapshot_ids
+
+        if (
+            promoted_snapshot_ids is None
+            and self.is_dev
+            and self.include_unmodified
+            and self.context_diff.unscoped_environment_snapshots is not None
+        ):
+            # In the limited plan environment, promoted_snapshot_ids=None is equivalent
+            # to promoting all snapshots because environment.snapshots is already scoped.
+            #
+            # However, this environment_for_record writes the full unscoped snapshot list
+            # in order to preserve out-of-scope snapshots in state. If we persisted None
+            # here, the stored environment would interpret that as "all unscoped snapshots
+            # are promoted".
+            #
+            # Instead, explicitly promote all snapshots from the limited plan environment.
+            promoted_snapshot_ids = [snapshot.snapshot_id for snapshot in environment.snapshots]
+
+        if (
+            promoted_snapshot_ids is not None
+            and self.context_diff.unscoped_previously_promoted_snapshot_ids is not None
+        ):
+            promoted_snapshot_ids = [
+                snapshot.snapshot_id
+                for snapshot in snapshots
+                if snapshot.snapshot_id
+                in {
+                    *self.context_diff.unscoped_previously_promoted_snapshot_ids,
+                    *promoted_snapshot_ids,
+                }
+            ]
+
+        return environment.copy(
+            update={
+                "snapshots_": snapshots,
+                "previous_finalized_snapshots_": (
+                    self.context_diff.previous_finalized_snapshots_for_environment
+                ),
+                "promoted_snapshot_ids_": promoted_snapshot_ids,
+            }
+        )
+
     def is_new_snapshot(self, snapshot: Snapshot) -> bool:
         """Returns True if the given snapshot is a new snapshot in this plan."""
         snapshot_id = snapshot.snapshot_id
@@ -268,6 +317,7 @@ class Plan(PydanticModel, frozen=True):
             end=self.end,
             new_snapshots=self.new_snapshots,
             environment=self.environment,
+            environment_for_record=self.environment_for_record,
             no_gaps=self.no_gaps,
             skip_backfill=self.skip_backfill,
             empty_backfill=self.empty_backfill,
@@ -313,6 +363,7 @@ class EvaluatablePlan(PydanticModel):
     end: TimeLike
     new_snapshots: t.List[Snapshot]
     environment: Environment
+    environment_for_record: t.Optional[Environment] = None
     no_gaps: bool
     skip_backfill: bool
     empty_backfill: bool

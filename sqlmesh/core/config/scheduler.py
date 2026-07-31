@@ -105,7 +105,11 @@ class _EngineAdapterStateSyncSchedulerConfig(SchedulerConfig):
 
         schema = context.config.get_state_schema(context.gateway)
         return EngineAdapterStateSync(
-            engine_adapter, schema=schema, cache_dir=context.cache_dir, console=context.console
+            engine_adapter,
+            schema=schema,
+            cache_dir=context.cache_dir,
+            console=context.console,
+            sync_projects=context.sync_projects,
         )
 
     def state_sync_fingerprint(self, context: GenericContext) -> str:

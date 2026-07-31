@@ -2355,6 +2355,41 @@ def test_plan_still_loads_state(runner: CliRunner, tmp_path: Path, mocker):
     assert mock.called, "state-sync was never accessed during `plan`"
 
 
+def test_project_scope_state_cli_flag(runner: CliRunner, tmp_path: Path, mocker):
+    _setup_local_only_project(tmp_path, mocker)
+    init_spy = mocker.spy(Context, "__init__")
+
+    runner.invoke(cli, ["--paths", str(tmp_path), "plan"], input="n\n")
+
+    assert init_spy.called, "Context was never constructed"
+    for call in init_spy.call_args_list:
+        assert call.kwargs["project_scope_state"] is False
+
+    init_spy.reset_mock()
+
+    runner.invoke(
+        cli,
+        ["--no-project-scope-state", "--paths", str(tmp_path), "plan"],
+        input="n\n",
+    )
+
+    assert init_spy.called, "Context was never constructed"
+    for call in init_spy.call_args_list:
+        assert call.kwargs["project_scope_state"] is False
+
+    init_spy.reset_mock()
+
+    runner.invoke(
+        cli,
+        ["--project-scope-state", "--paths", str(tmp_path), "plan"],
+        input="n\n",
+    )
+
+    assert init_spy.called, "Context was never constructed"
+    for call in init_spy.call_args_list:
+        assert call.kwargs["project_scope_state"] is True
+
+
 def test_format_does_not_open_state_connection(
     runner: CliRunner, tmp_path: Path, mocker, monkeypatch
 ):

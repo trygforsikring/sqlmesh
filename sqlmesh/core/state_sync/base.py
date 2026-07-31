@@ -77,6 +77,11 @@ SCHEMA_VERSION: int = MIN_SCHEMA_VERSION + len(MIGRATIONS) - 1
 class StateReader(abc.ABC):
     """Abstract base class for read-only operations on snapshot and environment state."""
 
+    @property
+    def project_scope(self) -> t.Set[str]:
+        """Projects currently scoped for state reads."""
+        return set()
+
     @abc.abstractmethod
     def get_snapshots(
         self, snapshot_ids: t.Iterable[SnapshotIdLike]
@@ -152,6 +157,14 @@ class StateReader(abc.ABC):
         Returns:
             The environment object.
         """
+
+    def get_environment_unscoped(self, environment: str) -> t.Optional[Environment]:
+        """Fetches the complete environment record, ignoring read-time project scope.
+
+        State readers that apply a non-empty project scope to environment reads must override
+        this method.
+        """
+        return self.get_environment(environment)
 
     @abc.abstractmethod
     def get_environments(self) -> t.List[Environment]:
@@ -536,6 +549,13 @@ class StateSync(StateReader, abc.ABC):
 class DelegatingStateSync(StateSync):
     def __init__(self, state_sync: StateSync) -> None:
         self.state_sync = state_sync
+
+    @property
+    def project_scope(self) -> t.Set[str]:
+        return self.state_sync.project_scope
+
+    def get_environment_unscoped(self, environment: str) -> t.Optional[Environment]:
+        return self.state_sync.get_environment_unscoped(environment)
 
 
 def _create_delegate_method(name: str) -> t.Callable:
