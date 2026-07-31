@@ -516,6 +516,7 @@ class SnapshotInfoMixin(ModelKindMixin):
 
 class SnapshotTableInfo(PydanticModel, SnapshotInfoMixin, frozen=True):
     name: str
+    project: t.Optional[str] = None
     fingerprint: SnapshotFingerprint
     version: str
     dev_version_: t.Optional[str] = Field(default=None, alias="dev_version")
@@ -1355,6 +1356,7 @@ class Snapshot(PydanticModel, SnapshotInfoMixin):
         return SnapshotTableInfo(
             physical_schema=self.physical_schema,
             name=self.name,
+            project=self.node.project or None,
             fingerprint=self.fingerprint,
             version=self.version,
             dev_version=self.dev_version,

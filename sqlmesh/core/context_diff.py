@@ -78,6 +78,12 @@ class ContextDiff(PydanticModel):
     """Snapshot IDs that were promoted by the previous plan."""
     previous_finalized_snapshots: t.Optional[t.List[SnapshotTableInfo]]
     """Snapshots from the previous finalized state."""
+    unscoped_environment_snapshots: t.Optional[t.List[SnapshotTableInfo]] = None
+    """Complete environment snapshot table infos to use when writing the environment record."""
+    unscoped_previous_finalized_snapshots: t.Optional[t.List[SnapshotTableInfo]] = None
+    """Complete previous finalized snapshot table infos to use when writing the environment record."""
+    unscoped_previously_promoted_snapshot_ids: t.Optional[t.Set[SnapshotId]] = None
+    """Complete promoted snapshot IDs to use when writing the environment record."""
     previous_requirements: t.Dict[str, str] = {}
     """Previous requirements."""
     requirements: t.Dict[str, str] = {}
@@ -134,8 +140,13 @@ class ContextDiff(PydanticModel):
 
         recreate_environment = always_recreate_environment and not environment == create_from
 
+        unscoped_env = None
+        unscoped_previously_promoted_snapshot_ids = None
+        project_scope = state_reader.project_scope
         if existing_env is None or existing_env.expired or recreate_environment:
             env = state_reader.get_environment(create_from.lower())
+            if project_scope:
+                unscoped_env = state_reader.get_environment_unscoped(create_from.lower())
 
             if not env and create_from != c.PROD:
                 get_console().log_warning(
@@ -147,6 +158,12 @@ class ContextDiff(PydanticModel):
             previously_promoted_snapshot_ids = set()
         else:
             env = existing_env
+            if project_scope:
+                unscoped_env = state_reader.get_environment_unscoped(environment)
+                if unscoped_env:
+                    unscoped_previously_promoted_snapshot_ids = {
+                        snapshot.snapshot_id for snapshot in unscoped_env.promoted_snapshots
+                    }
             is_new_environment = False
             previously_promoted_snapshot_ids = {s.snapshot_id for s in env.promoted_snapshots}
 
@@ -157,6 +174,13 @@ class ContextDiff(PydanticModel):
                 if not ensure_finalized_snapshots
                 else env.finalized_or_current_snapshots
             )
+        unscoped_environment_snapshot_infos = None
+        if unscoped_env:
+            unscoped_environment_snapshot_infos = (
+                unscoped_env.snapshots
+                if not ensure_finalized_snapshots
+                else unscoped_env.finalized_or_current_snapshots
+            )
         remote_snapshot_name_to_info = {
             snapshot_info.name: snapshot_info for snapshot_info in environment_snapshot_infos
         }
@@ -164,6 +188,11 @@ class ContextDiff(PydanticModel):
             snapshot_table_info.snapshot_id: snapshot_table_info
             for snapshot_table_info in environment_snapshot_infos
             if snapshot_table_info.name not in snapshots
+            and (
+                not project_scope
+                or snapshot_table_info.project is None
+                or snapshot_table_info.project in project_scope
+            )
         }
         added = {
             snapshot.snapshot_id
@@ -246,6 +275,11 @@ class ContextDiff(PydanticModel):
             previous_plan_id=previous_plan_id,
             previously_promoted_snapshot_ids=previously_promoted_snapshot_ids,
             previous_finalized_snapshots=env.previous_finalized_snapshots if env else None,
+            unscoped_environment_snapshots=unscoped_environment_snapshot_infos,
+            unscoped_previous_finalized_snapshots=(
+                unscoped_env.previous_finalized_snapshots if unscoped_env else None
+            ),
+            unscoped_previously_promoted_snapshot_ids=unscoped_previously_promoted_snapshot_ids,
             previous_requirements=env.requirements if env else {},
             requirements=requirements,
             diff_rendered=diff_rendered,
@@ -420,6 +454,58 @@ class ContextDiff(PydanticModel):
                 if s_id not in self.added and s.name not in self.modified_snapshots
             ],
         ]
+
+    @property
+    def snapshots_for_environment(self) -> t.List[SnapshotTableInfo]:
+        """Returns snapshots to write to the environment record."""
+        if self.unscoped_environment_snapshots is None:
+            return [snapshot.table_info for snapshot in self.snapshots.values()]
+
+        return self._apply_scoped_changes_to_snapshot_infos(self.unscoped_environment_snapshots)
+
+    @property
+    def previous_finalized_snapshots_for_environment(
+        self,
+    ) -> t.Optional[t.List[SnapshotTableInfo]]:
+        """Returns previous finalized snapshots to write to the environment record."""
+        if self.is_unfinalized_environment:
+            return (
+                self.unscoped_previous_finalized_snapshots
+                if self.unscoped_previous_finalized_snapshots is not None
+                else self.previous_finalized_snapshots
+            )
+
+        return (
+            self.unscoped_environment_snapshots
+            if self.unscoped_environment_snapshots is not None
+            else self.environment_snapshots
+        )
+
+    def _apply_scoped_changes_to_snapshot_infos(
+        self, base_snapshots: t.List[SnapshotTableInfo]
+    ) -> t.List[SnapshotTableInfo]:
+        current_snapshots_by_name = {
+            snapshot.name: snapshot.table_info for snapshot in self.snapshots.values()
+        }
+        removed_snapshot_names = {
+            snapshot_table_info.name for snapshot_table_info in self.removed_snapshots.values()
+        }
+
+        snapshot_infos = []
+        seen_names = set()
+        for snapshot_info in base_snapshots:
+            if snapshot_info.name in removed_snapshot_names:
+                continue
+
+            snapshot_infos.append(current_snapshots_by_name.get(snapshot_info.name, snapshot_info))
+            seen_names.add(snapshot_info.name)
+
+        snapshot_infos.extend(
+            snapshot_info
+            for name, snapshot_info in current_snapshots_by_name.items()
+            if name not in seen_names
+        )
+        return snapshot_infos
 
     def directly_modified(self, name: str) -> bool:
         """Returns whether or not a node was directly modified in this context.

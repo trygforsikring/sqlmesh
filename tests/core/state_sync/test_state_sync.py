@@ -31,8 +31,11 @@ from sqlmesh.core.snapshot import (
     SnapshotIntervals,
     SnapshotNameVersion,
     SnapshotTableCleanupTask,
+    SnapshotTableInfo,
     missing_intervals,
 )
+from sqlmesh.core.context_diff import ContextDiff
+from sqlmesh.core.plan import PlanBuilder
 from sqlmesh.core.state_sync import (
     CachingStateSync,
     EngineAdapterStateSync,
@@ -123,6 +126,53 @@ def promote_snapshots(
     )
     return state_sync.promote(
         env, no_gaps_snapshot_names=no_gaps_snapshot_names if no_gaps else set()
+    )
+
+
+def filter_finalized_environment(
+    state_sync: EngineAdapterStateSync,
+    snapshots: t.List[Snapshot],
+    sync_projects: t.Collection[str],
+    environment: str = "finalized_env",
+    previous_finalized_snapshots: t.Optional[t.List[Snapshot]] = None,
+) -> Environment:
+    previous_finalized_snapshots = previous_finalized_snapshots or snapshots
+    snapshots_to_categorize = {
+        snapshot.snapshot_id: snapshot for snapshot in [*snapshots, *previous_finalized_snapshots]
+    }
+    for snapshot in snapshots_to_categorize.values():
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    env = Environment(
+        name=environment,
+        snapshots=[snapshot.table_info for snapshot in snapshots],
+        previous_finalized_snapshots=[
+            snapshot.table_info for snapshot in previous_finalized_snapshots
+        ],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="test_plan_id",
+        previous_plan_id="test_plan_id",
+        finalized_ts=now_timestamp(),
+    )
+    state_sync.sync_projects = set(sync_projects)
+    return state_sync._filter_environment_snapshots_by_project_dependencies(env)
+
+
+def filter_snapshot_table_infos(
+    state_sync: EngineAdapterStateSync,
+    snapshots: t.List[Snapshot],
+    sync_projects: t.Collection[str],
+) -> t.List[SnapshotTableInfo]:
+    for snapshot in snapshots:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    state_sync.sync_projects = set(sync_projects)
+    return (
+        state_sync._filter_snapshots_by_project_dependencies(
+            [snapshot.table_info for snapshot in snapshots]
+        )
+        or []
     )
 
 
@@ -1138,6 +1188,922 @@ def test_delete_expired_environments(state_sync: EngineAdapterStateSync, make_sn
 
     # Deleting the environments should remove the corresponding environment's statements
     assert state_sync.get_environment_statements(env_a.name) == []
+
+
+def test_snapshot_project_dependency_filter(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    # DAG:
+    # project_a.ma1 -> project_a.ma2
+    #               -> project_b.mb1 -> project_b.mb2
+    #               -> project_c.mc1 -> project_c.mc2
+    #               -> project_d.md1 -> project_d.md2
+    #               -> project_e.me1 -> project_e.me2
+    # Each project also has one unrelated snapshot.
+    chain = [
+        ("project_a", "ma1"),
+        ("project_a", "ma2"),
+        ("project_b", "mb1"),
+        ("project_b", "mb2"),
+        ("project_c", "mc1"),
+        ("project_c", "mc2"),
+        ("project_d", "md1"),
+        ("project_d", "md2"),
+        ("project_e", "me1"),
+        ("project_e", "me2"),
+    ]
+    chain_snapshots: t.List[Snapshot] = []
+    for project, name in chain:
+        snapshot = make_snapshot(
+            SqlModel(name=name, project=project, query=parse_one("select 1, ds")),
+            version=f"{name}_version",
+        )
+        if chain_snapshots:
+            snapshot = snapshot.copy(update={"parents": (chain_snapshots[-1].snapshot_id,)})
+        chain_snapshots.append(snapshot)
+
+    unrelated_snapshots: t.List[Snapshot] = []
+    for project in ["project_a", "project_b", "project_c", "project_d", "project_e"]:
+        snapshot = make_snapshot(
+            SqlModel(
+                name=f"{project}_unrelated",
+                project=project,
+                query=parse_one("select 1, ds"),
+            ),
+            version=f"{project}_unrelated_version",
+        )
+        unrelated_snapshots.append(snapshot)
+
+    filtered_snapshots = filter_snapshot_table_infos(
+        state_sync, [*chain_snapshots, *unrelated_snapshots], {"project_c"}
+    )
+
+    assert filtered_snapshots == [
+        *[snapshot.table_info for snapshot in chain_snapshots],
+        unrelated_snapshots[2].table_info,
+    ]
+
+
+def test_environment_snapshot_project_dependency_filter_filters_environment_fields(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    current_scoped_snapshot = make_snapshot(
+        SqlModel(name="current_scoped", project="project_c", query=parse_one("select 1, ds")),
+        version="current_scoped_version",
+    )
+    current_downstream_snapshot = make_snapshot(
+        SqlModel(name="current_downstream", project="project_d", query=parse_one("select 1, ds")),
+        version="current_downstream_version",
+    ).copy(update={"parents": (current_scoped_snapshot.snapshot_id,)})
+    current_unrelated_snapshot = make_snapshot(
+        SqlModel(name="current_unrelated", project="project_d", query=parse_one("select 1, ds")),
+        version="current_unrelated_version",
+    )
+    previous_scoped_snapshot = make_snapshot(
+        SqlModel(name="previous_scoped", project="project_c", query=parse_one("select 1, ds")),
+        version="previous_scoped_version",
+    )
+    previous_downstream_snapshot = make_snapshot(
+        SqlModel(name="previous_downstream", project="project_e", query=parse_one("select 1, ds")),
+        version="previous_downstream_version",
+    ).copy(update={"parents": (previous_scoped_snapshot.snapshot_id,)})
+    previous_unrelated_snapshot = make_snapshot(
+        SqlModel(name="previous_unrelated", project="project_e", query=parse_one("select 1, ds")),
+        version="previous_unrelated_version",
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="sqlmesh.core.state_sync.db.facade"):
+        stored_env = filter_finalized_environment(
+            state_sync,
+            [
+                current_scoped_snapshot,
+                current_downstream_snapshot,
+                current_unrelated_snapshot,
+            ],
+            {"project_c"},
+            previous_finalized_snapshots=[
+                previous_scoped_snapshot,
+                previous_downstream_snapshot,
+                previous_unrelated_snapshot,
+            ],
+        )
+
+    assert stored_env.snapshots == [
+        current_scoped_snapshot.table_info,
+        current_downstream_snapshot.table_info,
+    ]
+    assert stored_env.previous_finalized_snapshots == [
+        previous_scoped_snapshot.table_info,
+        previous_downstream_snapshot.table_info,
+    ]
+    assert re.search(
+        r"Project-scoped environment 'finalized_env' snapshots by project: "
+        r"project_c=1, project_d=1; "
+        r"scope reduced from 3 to 2 snapshots \(33\.3% reduction\); "
+        r"context limited in \d+\.\d{3}s",
+        caplog.text,
+    )
+    assert re.search(
+        r"Project-scoped environment 'finalized_env' previous finalized snapshots by project: "
+        r"project_c=1, project_e=1; "
+        r"scope reduced from 3 to 2 snapshots \(33\.3% reduction\); "
+        r"context limited in \d+\.\d{3}s",
+        caplog.text,
+    )
+    assert (
+        "Project-scoped environment 'finalized_env' snapshot details: "
+        f"{current_scoped_snapshot.table_info.name} (project_c), "
+        f"{current_downstream_snapshot.table_info.name} (project_d)"
+    ) in caplog.messages
+    assert (
+        "Project-scoped environment 'finalized_env' previous finalized snapshot details: "
+        f"{previous_scoped_snapshot.table_info.name} (project_c), "
+        f"{previous_downstream_snapshot.table_info.name} (project_e)"
+    ) in caplog.messages
+
+
+def test_snapshot_project_dependency_filter_includes_multiple_parents(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    # DAG:
+    # project_c.same_project_parent ----\
+    #                                    -> project_c.child
+    # project_b.cross_project_parent ---/
+    # project_b.unrelated_cross_project
+    same_project_parent = make_snapshot(
+        SqlModel(name="same_project_parent", project="project_c", query=parse_one("select 1, ds")),
+        version="same_project_parent_version",
+    )
+    cross_project_parent = make_snapshot(
+        SqlModel(name="cross_project_parent", project="project_b", query=parse_one("select 1, ds")),
+        version="cross_project_parent_version",
+    )
+    child = make_snapshot(
+        SqlModel(name="child", project="project_c", query=parse_one("select 1, ds")),
+        version="child_version",
+    ).copy(
+        update={
+            "parents": (
+                same_project_parent.snapshot_id,
+                cross_project_parent.snapshot_id,
+            )
+        }
+    )
+    unrelated_cross_project_snapshot = make_snapshot(
+        SqlModel(
+            name="unrelated_cross_project",
+            project="project_b",
+            query=parse_one("select 1, ds"),
+        ),
+        version="unrelated_cross_project_version",
+    )
+
+    snapshots = [
+        same_project_parent,
+        cross_project_parent,
+        child,
+        unrelated_cross_project_snapshot,
+    ]
+
+    filtered_snapshots = filter_snapshot_table_infos(state_sync, snapshots, {"project_c"})
+
+    assert filtered_snapshots == [
+        same_project_parent.table_info,
+        cross_project_parent.table_info,
+        child.table_info,
+    ]
+
+
+def test_snapshot_project_dependency_filter_includes_multiple_downstreams(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    # DAG:
+    # project_c.parent -> project_c.same_project_child
+    #                  -> project_d.cross_project_child
+    # project_d.unrelated_cross_project
+    parent = make_snapshot(
+        SqlModel(name="parent", project="project_c", query=parse_one("select 1, ds")),
+        version="parent_version",
+    )
+    same_project_child = make_snapshot(
+        SqlModel(name="same_project_child", project="project_c", query=parse_one("select 1, ds")),
+        version="same_project_child_version",
+    ).copy(update={"parents": (parent.snapshot_id,)})
+    cross_project_child = make_snapshot(
+        SqlModel(name="cross_project_child", project="project_d", query=parse_one("select 1, ds")),
+        version="cross_project_child_version",
+    ).copy(update={"parents": (parent.snapshot_id,)})
+    unrelated_cross_project_snapshot = make_snapshot(
+        SqlModel(
+            name="unrelated_cross_project",
+            project="project_d",
+            query=parse_one("select 1, ds"),
+        ),
+        version="unrelated_cross_project_version",
+    )
+
+    snapshots = [
+        parent,
+        same_project_child,
+        cross_project_child,
+        unrelated_cross_project_snapshot,
+    ]
+
+    filtered_snapshots = filter_snapshot_table_infos(state_sync, snapshots, {"project_c"})
+
+    assert filtered_snapshots == [
+        parent.table_info,
+        same_project_child.table_info,
+        cross_project_child.table_info,
+    ]
+
+
+def test_snapshot_project_dependency_filter_includes_diamond_graph(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    # DAG:
+    # project_c.root -> project_d.left ----\
+    #                -> project_e.right ----> project_f.merged
+    # project_d.unrelated
+    root = make_snapshot(
+        SqlModel(name="root", project="project_c", query=parse_one("select 1, ds")),
+        version="root_version",
+    )
+    left = make_snapshot(
+        SqlModel(name="left", project="project_d", query=parse_one("select 1, ds")),
+        version="left_version",
+    ).copy(update={"parents": (root.snapshot_id,)})
+    right = make_snapshot(
+        SqlModel(name="right", project="project_e", query=parse_one("select 1, ds")),
+        version="right_version",
+    ).copy(update={"parents": (root.snapshot_id,)})
+    merged = make_snapshot(
+        SqlModel(name="merged", project="project_f", query=parse_one("select 1, ds")),
+        version="merged_version",
+    ).copy(update={"parents": (left.snapshot_id, right.snapshot_id)})
+    unrelated = make_snapshot(
+        SqlModel(name="unrelated", project="project_d", query=parse_one("select 1, ds")),
+        version="unrelated_version",
+    )
+
+    filtered_snapshots = filter_snapshot_table_infos(
+        state_sync, [root, left, right, merged, unrelated], {"project_c"}
+    )
+
+    assert filtered_snapshots == [
+        root.table_info,
+        left.table_info,
+        right.table_info,
+        merged.table_info,
+    ]
+
+
+def test_snapshot_project_dependency_filter_excludes_sibling_downstreams(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+) -> None:
+    # DAG:
+    # project_a.ma1 -> project_b.mb1
+    # project_a.ma1 -> project_c.mc1
+    # project_a.ma1 -> project_a.ma2
+    #
+    # Project B is loaded, so project_b.mb1 and its upstream dependency
+    # project_a.ma1 should be included.
+    #
+    # Sibling downstreams of project_a.ma1 should not be included just because
+    # they share the same upstream dependency.
+    project_a_ma1 = make_snapshot(
+        SqlModel(
+            name="ma1",
+            project="project_a",
+            query=parse_one("select 1, ds"),
+        ),
+        version="ma1_version",
+    )
+
+    project_b_mb1 = make_snapshot(
+        SqlModel(
+            name="mb1",
+            project="project_b",
+            query=parse_one("select 1, ds"),
+        ),
+        version="mb1_version",
+    ).copy(update={"parents": (project_a_ma1.snapshot_id,)})
+
+    project_c_mc1 = make_snapshot(
+        SqlModel(
+            name="mc1",
+            project="project_c",
+            query=parse_one("select 1, ds"),
+        ),
+        version="mc1_version",
+    ).copy(update={"parents": (project_a_ma1.snapshot_id,)})
+
+    project_a_ma2 = make_snapshot(
+        SqlModel(
+            name="ma2",
+            project="project_a",
+            query=parse_one("select 1, ds"),
+        ),
+        version="ma2_version",
+    ).copy(update={"parents": (project_a_ma1.snapshot_id,)})
+
+    filtered_snapshots = filter_snapshot_table_infos(
+        state_sync,
+        [
+            project_a_ma1,
+            project_b_mb1,
+            project_c_mc1,
+            project_a_ma2,
+        ],
+        {"project_b"},
+    )
+
+    assert filtered_snapshots == [
+        project_a_ma1.table_info,
+        project_b_mb1.table_info,
+    ]
+
+
+def test_snapshot_project_dependency_filter_supports_two_scoped_projects(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    # DAG:
+    # project_b.b -> project_c.c
+    # project_d.d -> project_e.e
+    # project_f.unrelated
+    project_b_snapshot = make_snapshot(
+        SqlModel(name="b", project="project_b", query=parse_one("select 1, ds")),
+        version="b_version",
+    )
+    project_c_snapshot = make_snapshot(
+        SqlModel(name="c", project="project_c", query=parse_one("select 1, ds")),
+        version="c_version",
+    ).copy(update={"parents": (project_b_snapshot.snapshot_id,)})
+    project_d_snapshot = make_snapshot(
+        SqlModel(name="d", project="project_d", query=parse_one("select 1, ds")),
+        version="d_version",
+    )
+    project_e_snapshot = make_snapshot(
+        SqlModel(name="e", project="project_e", query=parse_one("select 1, ds")),
+        version="e_version",
+    ).copy(update={"parents": (project_d_snapshot.snapshot_id,)})
+    unrelated = make_snapshot(
+        SqlModel(name="unrelated", project="project_f", query=parse_one("select 1, ds")),
+        version="unrelated_version",
+    )
+
+    filtered_snapshots = filter_snapshot_table_infos(
+        state_sync,
+        [
+            project_b_snapshot,
+            project_c_snapshot,
+            project_d_snapshot,
+            project_e_snapshot,
+            unrelated,
+        ],
+        {"project_b", "project_d"},
+    )
+
+    assert filtered_snapshots == [
+        project_b_snapshot.table_info,
+        project_c_snapshot.table_info,
+        project_d_snapshot.table_info,
+        project_e_snapshot.table_info,
+    ]
+
+
+def test_snapshot_project_dependency_filter_ignores_missing_parent(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    # DAG:
+    # project_b.missing_parent -> project_c.child
+    # project_d.unrelated
+    # project_b.missing_parent is absent from the environment snapshot list.
+    missing_parent = make_snapshot(
+        SqlModel(name="missing_parent", project="project_b", query=parse_one("select 1, ds")),
+        version="missing_parent_version",
+    )
+    child = make_snapshot(
+        SqlModel(name="child", project="project_c", query=parse_one("select 1, ds")),
+        version="child_version",
+    ).copy(update={"parents": (missing_parent.snapshot_id,)})
+    unrelated = make_snapshot(
+        SqlModel(name="unrelated", project="project_d", query=parse_one("select 1, ds")),
+        version="unrelated_version",
+    )
+
+    filtered_snapshots = filter_snapshot_table_infos(state_sync, [child, unrelated], {"project_c"})
+
+    assert filtered_snapshots == [child.table_info]
+
+
+def test_environment_snapshot_project_dependency_filter_returns_empty_when_no_scoped_snapshots(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+) -> None:
+    project_a_snapshot = make_snapshot(
+        SqlModel(name="a", project="project_a", query=parse_one("select 1, ds")),
+        version="a_version",
+    )
+    project_b_snapshot = make_snapshot(
+        SqlModel(name="b", project="project_b", query=parse_one("select 1, ds")),
+        version="b_version",
+    )
+    project_a_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    project_b_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    state_sync.push_snapshots([project_a_snapshot, project_b_snapshot])
+
+    environment = Environment(
+        name="finalized_env",
+        snapshots=[project_a_snapshot.table_info, project_b_snapshot.table_info],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="test_plan_id",
+        previous_plan_id="test_plan_id",
+        finalized_ts=now_timestamp(),
+    )
+    state_sync.promote(environment)
+    state_sync.sync_projects = {"project_z"}
+
+    stored_env = t.cast(Environment, state_sync.get_environment(environment.name))
+
+    assert stored_env.snapshots == []
+
+
+def test_snapshot_project_dependency_filter_includes_disconnected_scoped_snapshots(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    # DAG:
+    # project_c.first
+    # project_c.second
+    # project_d.unrelated
+    first_scoped_snapshot = make_snapshot(
+        SqlModel(name="first", project="project_c", query=parse_one("select 1, ds")),
+        version="first_version",
+    )
+    second_scoped_snapshot = make_snapshot(
+        SqlModel(name="second", project="project_c", query=parse_one("select 1, ds")),
+        version="second_version",
+    )
+    unrelated_cross_project_snapshot = make_snapshot(
+        SqlModel(name="unrelated", project="project_d", query=parse_one("select 1, ds")),
+        version="unrelated_version",
+    )
+
+    filtered_snapshots = filter_snapshot_table_infos(
+        state_sync,
+        [first_scoped_snapshot, second_scoped_snapshot, unrelated_cross_project_snapshot],
+        {"project_c"},
+    )
+
+    assert filtered_snapshots == [
+        first_scoped_snapshot.table_info,
+        second_scoped_snapshot.table_info,
+    ]
+
+
+def test_snapshot_project_dependency_filter_preserves_snapshots_missing_project(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    scoped_snapshot = make_snapshot(
+        SqlModel(name="scoped", project="project_c", query=parse_one("select 1, ds")),
+        version="scoped_version",
+    )
+    missing_project_snapshot = make_snapshot(
+        SqlModel(name="missing_project", query=parse_one("select 1, ds")),
+        version="missing_project_version",
+    )
+    missing_project_downstream = make_snapshot(
+        SqlModel(
+            name="missing_project_downstream",
+            project="project_d",
+            query=parse_one("select 1, ds"),
+        ),
+        version="missing_project_downstream_version",
+    ).copy(update={"parents": (missing_project_snapshot.snapshot_id,)})
+
+    with caplog.at_level(logging.WARNING, logger="sqlmesh.core.state_sync.db.facade"):
+        filtered_snapshots = filter_snapshot_table_infos(
+            state_sync,
+            [scoped_snapshot, missing_project_snapshot, missing_project_downstream],
+            {"project_c"},
+        )
+
+    assert filtered_snapshots == [
+        scoped_snapshot.table_info,
+        missing_project_snapshot.table_info,
+        missing_project_downstream.table_info,
+    ]
+    assert (
+        "Project-scoped snapshots has snapshots with missing project metadata; "
+        f"they will be treated as scoped snapshots: {missing_project_snapshot.table_info.name}"
+    ) in caplog.messages
+
+
+def test_context_diff_ignores_out_of_scope_deleted_snapshots(make_snapshot: t.Callable) -> None:
+    project_a_snapshot = make_snapshot(
+        SqlModel(name="project_a_model", project="project_a", query=parse_one("select 1, ds")),
+        version="project_a_version",
+    )
+    missing_project_snapshot = make_snapshot(
+        SqlModel(name="missing_project_model", query=parse_one("select 1, ds")),
+        version="missing_project_version",
+    )
+    downstream_snapshot = make_snapshot(
+        SqlModel(name="downstream", project="project_b", query=parse_one("select 1, ds")),
+        version="downstream_version",
+    )
+    project_a_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    missing_project_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    downstream_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    env = Environment(
+        name="prod",
+        snapshots=[
+            project_a_snapshot.table_info,
+            missing_project_snapshot.table_info,
+            downstream_snapshot.table_info,
+        ],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="test_plan_id",
+        previous_plan_id="test_plan_id",
+        finalized_ts=now_timestamp(),
+    )
+
+    class ProjectScopedStateReader:
+        project_scope = {"project_a"}
+
+        def get_environment(self, environment: str) -> Environment:
+            return env
+
+        def get_environment_unscoped(self, environment: str) -> Environment:
+            return env
+
+        def get_snapshots(self, snapshot_ids: t.Iterable[t.Any]) -> t.Dict[SnapshotId, Snapshot]:
+            return {
+                snapshot.snapshot_id: snapshot
+                for snapshot in [project_a_snapshot, missing_project_snapshot, downstream_snapshot]
+                if snapshot.snapshot_id in {s.snapshot_id for s in snapshot_ids}
+            }
+
+        def get_environment_statements(self, environment: str) -> t.List[EnvironmentStatements]:
+            return []
+
+    context_diff = ContextDiff.create(
+        environment="prod",
+        snapshots={project_a_snapshot.name: project_a_snapshot},
+        create_from="prod",
+        state_reader=t.cast(t.Any, ProjectScopedStateReader()),
+        environment_statements=[],
+    )
+
+    assert context_diff.removed_snapshots == {
+        missing_project_snapshot.snapshot_id: missing_project_snapshot.table_info
+    }
+
+
+def test_context_diff_uses_unscoped_environment_snapshots_for_writes(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+    mocker: MockerFixture,
+) -> None:
+    project_a_snapshot = make_snapshot(
+        SqlModel(name="model_a", project="project_a", query=parse_one("select 1, ds")),
+        version="project_a_version",
+    )
+    project_b_snapshot = make_snapshot(
+        SqlModel(name="model_b", project="project_b", query=parse_one("select 1, ds")),
+        version="project_b_version",
+    )
+    project_b_v2_snapshot = make_snapshot(
+        SqlModel(name="model_b", project="project_b", query=parse_one("select 2, ds")),
+        version="project_b_v2_version",
+    )
+    for snapshot in [project_a_snapshot, project_b_snapshot, project_b_v2_snapshot]:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    state_sync.push_snapshots([project_a_snapshot, project_b_snapshot])
+
+    prod_env = Environment(
+        name="prod",
+        snapshots=[project_a_snapshot.table_info, project_b_snapshot.table_info],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="prod_plan_id",
+        previous_plan_id="prod_plan_id",
+        finalized_ts=now_timestamp(),
+        promoted_snapshot_ids=[
+            project_a_snapshot.snapshot_id,
+            project_b_snapshot.snapshot_id,
+        ],
+    )
+    state_sync.promote(prod_env)
+    state_sync.sync_projects = {"project_b"}
+    get_snapshots_spy = mocker.spy(state_sync, "get_snapshots")
+
+    context_diff = ContextDiff.create(
+        environment="dev",
+        snapshots={project_b_v2_snapshot.name: project_b_v2_snapshot},
+        create_from="prod",
+        state_reader=state_sync,
+        environment_statements=[],
+    )
+
+    fetched_snapshot_ids = {
+        snapshot.snapshot_id for snapshot in get_snapshots_spy.call_args.args[0]
+    }
+    assert fetched_snapshot_ids == {
+        project_b_v2_snapshot.snapshot_id,
+        project_b_snapshot.snapshot_id,
+    }
+    assert project_a_snapshot.snapshot_id not in fetched_snapshot_ids
+    assert context_diff.snapshots_for_environment == [
+        project_a_snapshot.table_info,
+        project_b_v2_snapshot.table_info,
+    ]
+    assert context_diff.previous_finalized_snapshots_for_environment == [
+        project_a_snapshot.table_info,
+        project_b_snapshot.table_info,
+    ]
+
+    plan = PlanBuilder(context_diff, is_dev=True).build()
+
+    assert plan.environment.snapshots == [project_b_v2_snapshot.table_info]
+    assert plan.environment_for_record.snapshots == [
+        project_a_snapshot.table_info,
+        project_b_v2_snapshot.table_info,
+    ]
+    assert plan.environment_for_record.promoted_snapshot_ids == [project_b_v2_snapshot.snapshot_id]
+
+
+def test_context_diff_include_unmodified_promotes_all_limited_snapshots_in_dev_record(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+) -> None:
+    # DAG:
+    # project_a.ma1 -> project_b.mb1
+    # project_a.ma1 -> project_a.ma2
+    #
+    # With include_unmodified=True, plan.environment.promoted_snapshot_ids may be None
+    # because plan.environment.snapshots is already limited. However, environment_for_record
+    # writes the full unscoped snapshot list, so its promoted_snapshot_ids must be explicit
+    # and limited rather than None.
+    project_a_ma1 = make_snapshot(
+        SqlModel(
+            name="ma1",
+            project="project_a",
+            query=parse_one("select 1, ds"),
+        ),
+        version="ma1_version",
+    )
+
+    project_b_mb1 = make_snapshot(
+        SqlModel(
+            name="mb1",
+            project="project_b",
+            query=parse_one("select 1, ds"),
+        ),
+        version="mb1_version",
+    ).copy(update={"parents": (project_a_ma1.snapshot_id,)})
+
+    project_a_ma2 = make_snapshot(
+        SqlModel(
+            name="ma2",
+            project="project_a",
+            query=parse_one("select 1, ds"),
+        ),
+        version="ma2_version",
+    ).copy(update={"parents": (project_a_ma1.snapshot_id,)})
+
+    snapshots = [
+        project_a_ma1,
+        project_b_mb1,
+        project_a_ma2,
+    ]
+
+    for snapshot in snapshots:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    state_sync.push_snapshots(snapshots)
+
+    prod_env = Environment(
+        name="prod",
+        snapshots=[snapshot.table_info for snapshot in snapshots],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="prod_plan_id",
+        previous_plan_id="prod_plan_id",
+        finalized_ts=now_timestamp(),
+        promoted_snapshot_ids=[snapshot.snapshot_id for snapshot in snapshots],
+    )
+    state_sync.promote(prod_env)
+
+    state_sync.sync_projects = {"project_b"}
+
+    context_diff = ContextDiff.create(
+        environment="dev",
+        snapshots={
+            project_a_ma1.name: project_a_ma1,
+            project_b_mb1.name: project_b_mb1,
+        },
+        create_from="prod",
+        state_reader=state_sync,
+        environment_statements=[],
+    )
+
+    plan = PlanBuilder(
+        context_diff,
+        is_dev=True,
+        include_unmodified=True,
+    ).build()
+
+    assert plan.environment.snapshots == [
+        project_a_ma1.table_info,
+        project_b_mb1.table_info,
+    ]
+    assert plan.environment.promoted_snapshot_ids is None
+
+    assert plan.environment_for_record.snapshots == [
+        project_a_ma1.table_info,
+        project_b_mb1.table_info,
+        project_a_ma2.table_info,
+    ]
+    assert plan.environment_for_record.promoted_snapshot_ids is not None
+    assert set(plan.environment_for_record.promoted_snapshot_ids) == {
+        project_a_ma1.snapshot_id,
+        project_b_mb1.snapshot_id,
+    }
+
+
+def test_context_diff_does_not_promote_preserved_create_from_snapshot_in_dev_record(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+) -> None:
+    project_a_snapshot = make_snapshot(
+        SqlModel(name="model_a", project="project_a", query=parse_one("select 1, ds")),
+        version="project_a_version",
+    )
+    project_b_snapshot = make_snapshot(
+        SqlModel(name="model_b", project="project_b", query=parse_one("select 1, ds")),
+        version="project_b_version",
+    )
+    for snapshot in [project_a_snapshot, project_b_snapshot]:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    state_sync.push_snapshots([project_a_snapshot, project_b_snapshot])
+
+    prod_env = Environment(
+        name="prod",
+        snapshots=[project_a_snapshot.table_info, project_b_snapshot.table_info],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="prod_plan_id",
+        previous_plan_id="prod_plan_id",
+        finalized_ts=now_timestamp(),
+        promoted_snapshot_ids=[
+            project_a_snapshot.snapshot_id,
+            project_b_snapshot.snapshot_id,
+        ],
+    )
+    state_sync.promote(prod_env)
+    state_sync.sync_projects = {"project_b"}
+
+    context_diff = ContextDiff.create(
+        environment="dev",
+        snapshots={},
+        create_from="prod",
+        state_reader=state_sync,
+        environment_statements=[],
+    )
+
+    plan = PlanBuilder(context_diff, is_dev=True).build()
+
+    assert plan.environment_for_record.snapshots == [project_a_snapshot.table_info]
+    assert plan.environment_for_record.promoted_snapshot_ids == []
+
+
+def test_context_diff_preserves_existing_out_of_scope_promoted_snapshot_in_dev_record(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+) -> None:
+    project_a_snapshot = make_snapshot(
+        SqlModel(name="model_a", project="project_a", query=parse_one("select 1, ds")),
+        version="project_a_version",
+    )
+    project_b_snapshot = make_snapshot(
+        SqlModel(name="model_b", project="project_b", query=parse_one("select 1, ds")),
+        version="project_b_version",
+    )
+    for snapshot in [project_a_snapshot, project_b_snapshot]:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    state_sync.push_snapshots([project_a_snapshot, project_b_snapshot])
+
+    dev_env = Environment(
+        name="dev",
+        snapshots=[project_a_snapshot.table_info, project_b_snapshot.table_info],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="dev_plan_id",
+        previous_plan_id="dev_plan_id",
+        finalized_ts=now_timestamp(),
+        promoted_snapshot_ids=[
+            project_a_snapshot.snapshot_id,
+            project_b_snapshot.snapshot_id,
+        ],
+    )
+    state_sync.promote(dev_env)
+    state_sync.sync_projects = {"project_b"}
+
+    context_diff = ContextDiff.create(
+        environment="dev",
+        snapshots={},
+        create_from="prod",
+        state_reader=state_sync,
+        environment_statements=[],
+    )
+
+    plan = PlanBuilder(context_diff, is_dev=True).build()
+
+    assert plan.environment_for_record.snapshots == [project_a_snapshot.table_info]
+    assert plan.environment_for_record.promoted_snapshot_ids == [project_a_snapshot.snapshot_id]
+
+
+def test_project_filter_is_ignored_when_environment_has_no_project_metadata(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    snapshot_a = make_snapshot(
+        SqlModel(name="a", query=parse_one("select 1, ds")),
+        version="a_version",
+    )
+    snapshot_b = make_snapshot(
+        SqlModel(name="b", query=parse_one("select 1, ds")),
+        version="b_version",
+    )
+    snapshot_a.categorize_as(SnapshotChangeCategory.BREAKING)
+    snapshot_b.categorize_as(SnapshotChangeCategory.BREAKING)
+    state_sync.push_snapshots([snapshot_a, snapshot_b])
+
+    environment = Environment(
+        name="prod",
+        snapshots=[snapshot_a.table_info, snapshot_b.table_info],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="test_plan_id",
+        previous_plan_id="test_plan_id",
+        finalized_ts=now_timestamp(),
+    )
+    state_sync.promote(environment)
+
+    state_sync.sync_projects = {"project_a"}
+
+    with caplog.at_level(logging.WARNING, logger="sqlmesh.core.state_sync.db.facade"):
+        stored_env = t.cast(Environment, state_sync.get_environment("prod"))
+
+    assert stored_env.snapshots == [snapshot_a.table_info, snapshot_b.table_info]
+    assert (
+        "Project-scoped environment 'prod' has snapshots with missing project metadata; "
+        f"they will be treated as scoped snapshots: "
+        f"{snapshot_a.table_info.name}, {snapshot_b.table_info.name}"
+    ) in caplog.messages
+
+
+def test_unfinalized_prod_environment_snapshot_project_filter_is_ignored(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+) -> None:
+    project_a_snapshot = make_snapshot(
+        SqlModel(name="a", project="project_a", query=parse_one("select 1, ds")),
+        version="project_a_version",
+    )
+    project_b_snapshot = make_snapshot(
+        SqlModel(name="b", project="project_b", query=parse_one("select 2, ds")),
+        version="project_b_version",
+    )
+    project_a_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    project_b_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    state_sync.push_snapshots([project_a_snapshot, project_b_snapshot])
+
+    unfinalized_prod_env = Environment(
+        name="prod",
+        snapshots=[project_a_snapshot.table_info, project_b_snapshot.table_info],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="test_plan_id",
+        previous_plan_id="test_plan_id",
+    )
+    state_sync.promote(unfinalized_prod_env)
+
+    state_sync.sync_projects = {"project_a"}
+
+    stored_env = t.cast(Environment, state_sync.get_environment("prod"))
+
+    assert stored_env.snapshots == [project_a_snapshot.table_info, project_b_snapshot.table_info]
 
 
 def test_delete_expired_snapshots(state_sync: EngineAdapterStateSync, make_snapshot: t.Callable):

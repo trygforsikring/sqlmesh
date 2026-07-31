@@ -364,7 +364,7 @@ class BuiltInPlanEvaluator(PlanEvaluator):
         self, stage: stages.EnvironmentRecordUpdateStage, plan: EvaluatablePlan
     ) -> None:
         self.state_sync.promote(
-            plan.environment,
+            plan.environment_for_record or plan.environment,
             no_gaps_snapshot_names=stage.no_gaps_snapshot_names if plan.no_gaps else set(),
             environment_statements=plan.environment_statements,
         )

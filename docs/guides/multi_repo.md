@@ -104,6 +104,13 @@ The target environment has been updated successfully
 
 SQLMesh detects the entire lineage of the non-breaking change even though you only have one project "checked out".
 
+## Project-scoped state sync
+
+In large multi-project deployments, the remote SQLMesh state can contain snapshots for many projects.
+Pass `--project-scope-state` to limit environment snapshot reads to the loaded projects and their upstream and downstream dependencies.
+This flag is intended for partial project loads; when loading every project, full remote state reads are usually more appropriate.
+Dependency snapshots from other projects are still loaded when they are needed to parse models and categorize downstream changes, but they are not treated as deleted models for the loaded project.
+
 ## Make a breaking change and backfill
 Change col_a to 1 + 1.
 

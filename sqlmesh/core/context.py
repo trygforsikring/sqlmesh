@@ -366,6 +366,8 @@ class GenericContext(BaseContext, t.Generic[C]):
         load_state: Whether to merge remote state into the local project during load (default True).
             Only intended for local-only operations like format; plan/apply in multi-repo projects
             require it to see models owned by other projects.
+        project_scope_state: Whether to limit remote state environment reads to loaded projects
+            and their dependencies.
         console: The rich instance used for printing out CLI command results.
         users: A list of users to make known to SQLMesh.
     """
@@ -390,6 +392,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         config_loader_kwargs: t.Optional[t.Dict[str, t.Any]] = None,
         selector: t.Optional[t.Type[Selector]] = None,
         load_state: bool = True,
+        project_scope_state: bool = False,
     ):
         self.configs = (
             config
@@ -468,6 +471,9 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         self._provided_state_sync: t.Optional[StateSync] = state_sync
         self._state_sync: t.Optional[StateSync] = None
+        self.sync_projects = (
+            {project for project in self._projects if project} if project_scope_state else set()
+        )
 
         # Should we dedupe notification_targets? If so how?
         self.notification_targets = (notification_targets or []) + self.config.notification_targets
