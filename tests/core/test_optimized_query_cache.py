@@ -1,15 +1,21 @@
 """Tests for lazy hydration and release of the optimized query cache."""
 
 import typing as t
+import pickle
 
 import pytest
 from sqlglot import exp
 
 from sqlmesh.core import dialect as d
 from sqlmesh.core.model import load_sql_based_model
-from sqlmesh.core.model.cache import OptimizedQueryCache
+from sqlmesh.core.model.cache import (
+    OptimizedQueryCache,
+    _init_optimized_query_cache,
+    load_optimized_query_and_mapping,
+)
 from sqlmesh.core.model.definition import SqlModel
 from sqlmesh.core.model.schema import update_model_schemas
+from sqlmesh.core.linter.rules.builtin import NoAmbiguousProjections
 from sqlmesh.utils import UniqueKeyDict
 from sqlmesh.utils.dag import DAG
 
@@ -71,6 +77,159 @@ def test_cache_hit_arms_loader_without_hydrating(cache: OptimizedQueryCache) -> 
     # Nothing deserialized yet - only the loader is armed.
     assert renderer._optimized_cache is None
     assert renderer._optimized_cache_loader is not None
+
+
+def test_cache_hit_loads_metadata_without_hydrating_ast(
+    cache: OptimizedQueryCache, monkeypatch
+) -> None:
+    seed = _make_model(query="SELECT 1 AS a, 'x' AS b")
+    cache.with_optimized_query(seed)
+
+    model = _fresh_copy(seed)
+    hit = cache.with_optimized_query(model)
+
+    assert hit
+    renderer = model._query_renderer
+    assert renderer._optimized_cache is None
+    assert renderer._optimized_cache_loader is not None
+    assert model.columns_to_types == {
+        "a": exp.DataType.build("int"),
+        "b": exp.DataType.build("text"),
+    }
+
+    # Metadata access must not deserialize the optimized query entry.
+    monkeypatch.setattr(
+        cache._file_cache,
+        "get",
+        lambda *_args, **_kwargs: pytest.fail("AST was hydrated"),
+    )
+    assert model.columns_to_types is not None
+
+
+def test_metadata_sidecar_is_loaded_by_a_fresh_cache_without_reading_ast(
+    cache: OptimizedQueryCache, tmp_path, monkeypatch
+) -> None:
+    seed = _make_model(query="SELECT 1 AS a, 'x' AS b")
+    cache.with_optimized_query(seed)
+
+    model = _fresh_copy(seed)
+    fresh_cache = OptimizedQueryCache(tmp_path)
+    monkeypatch.setattr(
+        fresh_cache._file_cache,
+        "get",
+        lambda *_args, **_kwargs: pytest.fail("AST cache was read"),
+    )
+
+    assert fresh_cache.with_optimized_query(model)
+    assert model.columns_to_types == {
+        "a": exp.DataType.build("int"),
+        "b": exp.DataType.build("text"),
+    }
+
+
+def test_missing_metadata_sidecar_is_rebuilt_from_query_cache(
+    cache: OptimizedQueryCache,
+) -> None:
+    seed = _make_model(query="SELECT 1 AS a, 'x' AS b")
+    cache.with_optimized_query(seed)
+    name = OptimizedQueryCache._entry_name(seed)
+    metadata_path = cache._metadata_cache._cache_entry_path(name)
+    metadata_path.unlink()
+
+    model = _fresh_copy(seed)
+    assert cache.with_optimized_query(model)
+    assert model.columns_to_types == {
+        "a": exp.DataType.build("int"),
+        "b": exp.DataType.build("text"),
+    }
+    assert metadata_path.exists()
+
+
+def test_cached_column_descriptions_are_restored(cache: OptimizedQueryCache) -> None:
+    seed = _make_model(query="SELECT 1 /* a description */ AS a, 'x' /* b description */ AS b")
+    cache.with_optimized_query(seed)
+
+    model = _fresh_copy(seed)
+    assert cache.with_optimized_query(model)
+
+    assert model.column_descriptions == {
+        "a": "a description",
+        "b": "b description",
+    }
+
+
+def test_cached_query_facts_include_self_reference(cache: OptimizedQueryCache) -> None:
+    model = _make_model(query="SELECT a FROM db.test_model")
+
+    cache.with_optimized_query(model)
+
+    assert model._query_facts is not None
+    assert model._query_facts["rendered"] is True
+    assert model._query_facts["projection_count"] == 1
+    assert model._query_facts["depends_on_self"] is True
+
+
+def test_metadata_for_unrendered_query_has_empty_query_facts() -> None:
+    model = _make_model()
+
+    metadata = OptimizedQueryCache._metadata_from_query(model, None)
+
+    assert metadata.columns_to_types is None
+    assert metadata.query_facts == {
+        "rendered": False,
+        "projection_count": 0,
+        "lint_violations": {},
+    }
+
+
+def test_cold_worker_returns_metadata_without_reading_ast_cache(
+    cache: OptimizedQueryCache, monkeypatch
+) -> None:
+    model = _make_model(query="SELECT 1 AS a, 'x' AS b")
+    _init_optimized_query_cache(cache)
+
+    monkeypatch.setattr(
+        cache._file_cache,
+        "get",
+        lambda *_args, **_kwargs: pytest.fail("cold worker read the AST cache"),
+    )
+
+    result = load_optimized_query_and_mapping(model, {})
+
+    assert result[5] is not None
+    assert result[5].columns_to_types == {"a": "INT", "b": "TEXT"}
+
+
+def test_validation_uses_worker_facts_without_hydrating_ast(
+    cache: OptimizedQueryCache, monkeypatch
+) -> None:
+    model = _make_model(query="SELECT 1 AS a, 'x' AS b")
+    cache.with_optimized_query(model)
+    model.release_optimized_query_cache()
+
+    monkeypatch.setattr(
+        cache._file_cache,
+        "get",
+        lambda *_args, **_kwargs: pytest.fail("AST was hydrated"),
+    )
+    model.validate_definition()
+
+
+def test_ambiguous_projection_lint_uses_worker_facts_without_ast(
+    cache: OptimizedQueryCache, monkeypatch
+) -> None:
+    model = _make_model(query="SELECT 1 AS a, 2 AS a")
+    cache.with_optimized_query(model)
+    model.release_optimized_query_cache()
+
+    monkeypatch.setattr(
+        cache._file_cache,
+        "get",
+        lambda *_args, **_kwargs: pytest.fail("AST was hydrated"),
+    )
+    violation = NoAmbiguousProjections(t.cast(t.Any, None)).check_model(model)
+
+    assert violation is not None
 
 
 def test_render_hydrates_lazily_and_keeps_loader_armed(cache: OptimizedQueryCache) -> None:
@@ -146,6 +305,8 @@ def test_update_schema_disarms_stale_loader(cache: OptimizedQueryCache) -> None:
 
     assert renderer._optimized_cache_loader is None
     assert renderer._optimized_cache is None
+    assert model.has_cached_query_metadata is False
+    assert model._query_facts is None
 
 
 def test_corrupt_entry_disarms_loader_and_falls_back_to_render(
@@ -183,6 +344,22 @@ def test_with_optimized_query_skips_already_hydrated_renderer(
     assert hit
     # Same object: no second deserialization/attach happened.
     assert renderer._optimized_cache is pinned
+
+
+def test_copy_and_serialization_clear_cached_query_metadata(cache: OptimizedQueryCache) -> None:
+    model = _make_model(query="SELECT 1 AS a")
+    cache.with_optimized_query(model)
+    assert model.has_cached_query_metadata
+
+    copied = model.copy()
+    assert copied.has_cached_query_metadata is False
+    assert copied._query_facts is None
+    assert copied._cached_renderer_violations is None
+
+    restored = pickle.loads(pickle.dumps(model))
+    assert restored.has_cached_query_metadata is False
+    assert restored._query_facts is None
+    assert restored._cached_renderer_violations is None
 
 
 def test_update_model_schemas_releases_after_deriving_columns(tmp_path) -> None:

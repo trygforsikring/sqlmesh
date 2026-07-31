@@ -37,7 +37,7 @@ if t.TYPE_CHECKING:
     from sqlglot._typing import E
     from sqlglot.dialects.dialect import DialectType
 
-    from sqlmesh.core.linter.rule import Rule
+    from sqlmesh.core._typing import RendererViolations
     from sqlmesh.core.model.definition import _Model
     from sqlmesh.core.snapshot import DeployabilityIndex, Snapshot
 
@@ -519,7 +519,7 @@ class QueryRenderer(BaseExpressionRenderer):
         super().__init__(*args, **kwargs)
         self._optimized_cache: t.Optional[exp.Query] = None
         self._optimized_cache_loader: t.Optional[t.Callable[[], t.Optional[t.Any]]] = None
-        self._violated_rules: t.Dict[type[Rule], t.Any] = {}
+        self._violated_rules: RendererViolations = {}
 
     def update_schema(self, schema: t.Dict[str, t.Any]) -> None:
         super().update_schema(schema)
@@ -658,7 +658,7 @@ class QueryRenderer(BaseExpressionRenderer):
     def update_cache(
         self,
         expression: t.Optional[exp.Expr],
-        violated_rules: t.Optional[t.Dict[type[Rule], t.Any]] = None,
+        violated_rules: t.Optional[RendererViolations] = None,
         optimized: bool = False,
     ) -> None:
         if optimized:

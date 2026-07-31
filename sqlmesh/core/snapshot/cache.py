@@ -4,6 +4,7 @@ import logging
 import typing as t
 
 from pathlib import Path
+
 from sqlmesh.core.model.cache import (
     OptimizedQueryCache,
     optimized_query_cache_pool,
@@ -56,7 +57,11 @@ class SnapshotCache:
                 snapshots[snapshot.snapshot_id] = snapshot
 
         with optimized_query_cache_pool(self._optimized_query_cache) as executor:
-            for key, entry_name in executor.map(
+            for (
+                key,
+                entry_name,
+                metadata,
+            ) in executor.map(
                 load_optimized_query,
                 (
                     (snapshot.model, s_id)
@@ -64,10 +69,9 @@ class SnapshotCache:
                     if snapshot.is_model
                 ),
             ):
+                model = snapshots[key].model
                 if entry_name:
-                    self._optimized_query_cache.with_optimized_query(
-                        snapshots[key].model, entry_name
-                    )
+                    self._optimized_query_cache.with_optimized_query(model, entry_name)
 
         for snapshot in snapshots.values():
             self._update_node_hash_cache(snapshot)

@@ -87,7 +87,14 @@ def _update_model_schemas(
             for future in as_completed(futures):
                 try:
                     futures.remove(future)
-                    fqn, entry_name, data_hash, metadata_hash, mapping_schema = future.result()
+                    (
+                        fqn,
+                        entry_name,
+                        data_hash,
+                        metadata_hash,
+                        mapping_schema,
+                        metadata,
+                    ) = future.result()
                     model = models[fqn]
                     model._data_hash = data_hash
                     model._metadata_hash = metadata_hash
