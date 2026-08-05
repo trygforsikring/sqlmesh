@@ -348,11 +348,13 @@ class EngineAdapterStateSync(StateSync):
     ) -> None:
         self.snapshot_state.update_auto_restatements(next_auto_restatement_ts)
 
-    def get_environment(self, environment: str) -> t.Optional[Environment]:
+    def get_environment(
+        self, environment: str, include_upstream_for: t.Set[str] = set()
+    ) -> t.Optional[Environment]:
         environment_obj = self.environment_state.get_environment(environment)
         if environment_obj:
             environment_obj = self._filter_environment_snapshots_by_project_dependencies(
-                environment_obj
+                environment_obj, include_upstream_for=include_upstream_for
             )
         return environment_obj
 
@@ -385,7 +387,9 @@ class EngineAdapterStateSync(StateSync):
         return self.environment_state.get_environments_summary()
 
     def _filter_environment_snapshots_by_project_dependencies(
-        self, environment: Environment
+        self,
+        environment: Environment,
+        include_upstream_for: t.Set[str] = set(),
     ) -> Environment:
         if not self.sync_projects or (environment.name == c.PROD and not environment.finalized_ts):
             return environment
@@ -394,6 +398,7 @@ class EngineAdapterStateSync(StateSync):
             self._filter_snapshots_by_project_dependencies(
                 environment.snapshots,
                 log_label=f"environment '{environment.name}'",
+                include_upstream_for=include_upstream_for,
             )
             or []
         )
@@ -420,6 +425,7 @@ class EngineAdapterStateSync(StateSync):
         self,
         snapshots: t.Optional[t.List[SnapshotTableInfo]],
         log_label: str = "snapshots",
+        include_upstream_for: t.Set[str] = set(),
     ) -> t.Optional[t.List[SnapshotTableInfo]]:
         filter_start_ts = time.perf_counter()
 
@@ -438,8 +444,11 @@ class EngineAdapterStateSync(StateSync):
             for snapshot in snapshots
             if snapshot.project is None or snapshot.project in self.sync_projects
         }
+        upstream_only_ids = {
+            snapshot.snapshot_id for snapshot in snapshots if snapshot.name in include_upstream_for
+        }
 
-        if not scoped_ids:
+        if not scoped_ids and not upstream_only_ids:
             return []
 
         snapshots_by_id = {snapshot.snapshot_id: snapshot for snapshot in snapshots}
@@ -483,7 +492,9 @@ class EngineAdapterStateSync(StateSync):
             return upstream_ids
 
         impacted_ids = scoped_ids | downstream_closure(scoped_ids)
-        included_ids = impacted_ids | upstream_closure(impacted_ids)
+        included_ids = (
+            impacted_ids | upstream_only_ids | upstream_closure(impacted_ids | upstream_only_ids)
+        )
 
         filtered_snapshots = [
             snapshot for snapshot in snapshots if snapshot.snapshot_id in included_ids

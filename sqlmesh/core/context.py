@@ -696,7 +696,22 @@ class GenericContext(BaseContext, t.Generic[C]):
         uncached = set()
 
         if self._load_state and any(self._projects):
-            prod = self.state_reader.get_environment(c.PROD)
+            if self.sync_projects:
+                local_model_names = set(self._models)
+                dependency_names: t.Set[str] = set()
+                for model in self._models.values():
+                    dependency_names.update(
+                        dependency
+                        for dependency in model.depends_on
+                        if dependency not in local_model_names
+                    )
+                prod = (
+                    self.state_reader.get_environment(c.PROD, include_upstream_for=dependency_names)
+                    if dependency_names
+                    else self.state_reader.get_environment(c.PROD)
+                )
+            else:
+                prod = self.state_reader.get_environment(c.PROD)
 
             if prod:
                 for snapshot in self.state_reader.get_snapshots(prod.snapshots).values():

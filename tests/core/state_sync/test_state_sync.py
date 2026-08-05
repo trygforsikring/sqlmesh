@@ -1244,6 +1244,73 @@ def test_snapshot_project_dependency_filter(
     ]
 
 
+def test_environment_project_dependency_filter_includes_explicit_upstream_only(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    upstream = make_snapshot(
+        SqlModel(name="upstream", project="project_a", query=parse_one("select 1, ds")),
+        version="upstream_version",
+    )
+    dependency = make_snapshot(
+        SqlModel(
+            name="dependency",
+            project="project_a",
+            query=parse_one("select 1, ds from upstream"),
+            depends_on={upstream.name},
+        ),
+        version="dependency_version",
+    ).copy(update={"parents": (upstream.snapshot_id,)})
+    dependency_downstream = make_snapshot(
+        SqlModel(
+            name="dependency_downstream",
+            project="project_c",
+            query=parse_one("select 1, ds from dependency"),
+            depends_on={dependency.name},
+        ),
+        version="dependency_downstream_version",
+    ).copy(update={"parents": (dependency.snapshot_id,)})
+    scoped = make_snapshot(
+        SqlModel(name="scoped", project="project_b", query=parse_one("select 1, ds")),
+        version="scoped_version",
+    )
+    unrelated = make_snapshot(
+        SqlModel(name="unrelated", project="project_c", query=parse_one("select 1, ds")),
+        version="unrelated_version",
+    )
+    for snapshot in [upstream, dependency, dependency_downstream, scoped, unrelated]:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    state_sync.push_snapshots([upstream, dependency, dependency_downstream, scoped, unrelated])
+    prod_env = Environment(
+        name="prod",
+        snapshots=[
+            upstream.table_info,
+            dependency.table_info,
+            dependency_downstream.table_info,
+            scoped.table_info,
+            unrelated.table_info,
+        ],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="prod_plan_id",
+        previous_plan_id="prod_plan_id",
+        finalized_ts=now_timestamp(),
+    )
+    state_sync.promote(prod_env)
+    state_sync.sync_projects = {"project_b"}
+
+    env = t.cast(
+        Environment,
+        state_sync.get_environment("prod", include_upstream_for={dependency.name}),
+    )
+
+    assert env.snapshots == [
+        upstream.table_info,
+        dependency.table_info,
+        scoped.table_info,
+    ]
+
+
 def test_environment_snapshot_project_dependency_filter_filters_environment_fields(
     state_sync: EngineAdapterStateSync,
     make_snapshot: t.Callable,
@@ -1839,6 +1906,62 @@ def test_context_diff_uses_unscoped_environment_snapshots_for_writes(
         project_b_v2_snapshot.table_info,
     ]
     assert plan.environment_for_record.promoted_snapshot_ids == [project_b_v2_snapshot.snapshot_id]
+
+
+def test_context_diff_does_not_promote_unscoped_dependency_already_in_environment(
+    state_sync: EngineAdapterStateSync,
+    make_snapshot: t.Callable,
+) -> None:
+    dependency = make_snapshot(
+        SqlModel(name="dependency", project="project_a", query=parse_one("select 1, ds")),
+        version="dependency_version",
+    )
+    new_model = make_snapshot(
+        SqlModel(
+            name="new_model",
+            project="project_b",
+            query=parse_one("select * from dependency"),
+            depends_on={dependency.name},
+        ),
+        version="new_model_version",
+    ).copy(update={"parents": (dependency.snapshot_id,)})
+    for snapshot in [dependency, new_model]:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    state_sync.push_snapshots([dependency])
+    dev_env = Environment(
+        name="dev",
+        snapshots=[dependency.table_info],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="dev_plan_id",
+        previous_plan_id="dev_plan_id",
+        finalized_ts=now_timestamp(),
+        promoted_snapshot_ids=[],
+    )
+    state_sync.promote(dev_env)
+    state_sync.sync_projects = {"project_b"}
+
+    context_diff = ContextDiff.create(
+        environment="dev",
+        snapshots={
+            dependency.name: dependency,
+            new_model.name: new_model,
+        },
+        create_from="prod",
+        state_reader=state_sync,
+        environment_statements=[],
+    )
+
+    assert context_diff.added == {new_model.snapshot_id}
+
+    plan = PlanBuilder(context_diff, is_dev=True).build()
+
+    assert plan.environment_for_record.snapshots == [
+        dependency.table_info,
+        new_model.table_info,
+    ]
+    assert plan.environment_for_record.promoted_snapshot_ids == [new_model.snapshot_id]
 
 
 def test_context_diff_include_unmodified_promotes_all_limited_snapshots_in_dev_record(
