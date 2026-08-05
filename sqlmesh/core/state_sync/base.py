@@ -148,11 +148,15 @@ class StateReader(abc.ABC):
         """
 
     @abc.abstractmethod
-    def get_environment(self, environment: str) -> t.Optional[Environment]:
+    def get_environment(
+        self, environment: str, include_upstream_for: t.Set[str] = set()
+    ) -> t.Optional[Environment]:
         """Fetches the environment if it exists.
 
         Args:
             environment: The environment
+            include_upstream_for: Snapshot names whose upstream dependencies should be included
+                in project-scoped environment reads.
 
         Returns:
             The environment object.

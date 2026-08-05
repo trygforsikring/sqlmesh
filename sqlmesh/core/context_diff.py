@@ -184,6 +184,12 @@ class ContextDiff(PydanticModel):
         remote_snapshot_name_to_info = {
             snapshot_info.name: snapshot_info for snapshot_info in environment_snapshot_infos
         }
+        comparison_snapshot_name_to_info = remote_snapshot_name_to_info
+        if unscoped_environment_snapshot_infos is not None:
+            comparison_snapshot_name_to_info = {
+                snapshot_info.name: snapshot_info
+                for snapshot_info in unscoped_environment_snapshot_infos
+            }
         removed = {
             snapshot_table_info.snapshot_id: snapshot_table_info
             for snapshot_table_info in environment_snapshot_infos
@@ -197,13 +203,13 @@ class ContextDiff(PydanticModel):
         added = {
             snapshot.snapshot_id
             for snapshot in snapshots.values()
-            if snapshot.name not in remote_snapshot_name_to_info
+            if snapshot.name not in comparison_snapshot_name_to_info
         }
         modified_snapshot_name_to_snapshot_info = {
-            snapshot.name: remote_snapshot_name_to_info[snapshot.name]
+            snapshot.name: comparison_snapshot_name_to_info[snapshot.name]
             for snapshot in snapshots.values()
             if snapshot.snapshot_id not in added
-            and snapshot.fingerprint != remote_snapshot_name_to_info[snapshot.name].fingerprint
+            and snapshot.fingerprint != comparison_snapshot_name_to_info[snapshot.name].fingerprint
         }
 
         stored = state_reader.get_snapshots(
