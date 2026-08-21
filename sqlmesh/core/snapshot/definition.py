@@ -2126,6 +2126,29 @@ def expand_range(start_ts: int, end_ts: int, interval_unit: IntervalUnit) -> t.L
     return timestamps
 
 
+def expand_range_batched(
+    start_ts: int, end_ts: int, interval_unit: IntervalUnit, batch_size: t.Optional[int]
+) -> t.Iterator[Interval]:
+    """Yields (start, end) batch boundaries covering [start_ts, end_ts) in chunks
+    of batch_size unit intervals, without materializing the units."""
+    if not batch_size:
+        yield (start_ts, end_ts)
+        return
+    croniter = interval_unit.croniter(start_ts)
+    batch_start = start_ts
+    n = 0
+    while True:
+        ts = to_timestamp(croniter.get_next(estimate=True))
+        if ts >= end_ts:
+            yield (batch_start, end_ts)
+            return
+        n += 1
+        if n == batch_size:
+            yield (batch_start, ts)
+            batch_start = ts
+            n = 0
+
+
 @lru_cache(maxsize=16384)
 def compute_missing_intervals(
     interval_unit: IntervalUnit,
