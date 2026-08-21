@@ -678,6 +678,48 @@ def test_interval_diff():
     assert interval_diff([(1, 2), (2, 3)], [(2, 3)], uninterrupted=True) == [(1, 2)]
 
 
+@pytest.mark.parametrize("has_signals", [False, True])
+def test_batch_intervals_checks_only_models_with_signals(
+    mocker: MockerFixture, make_snapshot, has_signals: bool
+):
+    model = SqlModel(
+        name="test_model",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+        query=parse_one("SELECT @start_date AS ds"),
+        signals=[("test_signal", {})] if has_signals else [],
+    )
+    snapshot = make_snapshot(model)
+    scheduler = Scheduler(
+        snapshots=[snapshot],
+        snapshot_evaluator=SnapshotEvaluator(adapters=mocker.MagicMock(), ddl_concurrent_tasks=1),
+        state_sync=mocker.MagicMock(),
+        max_workers=1,
+        default_catalog=None,
+    )
+    check_ready_intervals = mocker.patch.object(
+        scheduler,
+        "_check_ready_intervals",
+        side_effect=lambda _snapshot, intervals, *_: intervals,
+    )
+    start_ts = to_timestamp("2023-01-01")
+    end_ts = to_timestamp("2023-01-04")
+
+    batches = scheduler.batch_intervals(
+        {snapshot: [(start_ts, end_ts)]},
+        deployability_index=mocker.Mock(),
+        environment_naming_info=EnvironmentNamingInfo(),
+    )
+
+    assert batches == {snapshot: [(start_ts, end_ts)]}
+    assert check_ready_intervals.call_count == int(has_signals)
+    if has_signals:
+        assert check_ready_intervals.call_args.args[1] == [
+            (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
+            (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
+            (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
+        ]
+
+
 def test_signal_intervals(mocker: MockerFixture, make_snapshot, get_batched_missing_intervals):
     @signal()
     def signal_a(batch: DatetimeRanges, context: ExecutionContext):

@@ -33,6 +33,7 @@ from sqlmesh.core.snapshot.definition import check_ready_intervals
 from sqlmesh.core.snapshot.definition import (
     Interval,
     expand_range,
+    expand_range_batched,
     parent_snapshots_by_name,
 )
 from sqlmesh.core.state_sync import StateSync
@@ -341,67 +342,88 @@ class Scheduler:
     ) -> t.Dict[Snapshot, Intervals]:
         dag = dag or snapshots_to_dag(merged_intervals)
 
-        snapshot_intervals: t.Dict[SnapshotId, t.Tuple[Snapshot, t.List[Interval]]] = {
-            snapshot.snapshot_id: (
-                snapshot,
-                [
-                    i
-                    for interval in intervals
-                    for i in _expand_range_as_interval(*interval, snapshot.node.interval_unit)
-                ],
-            )
-            for snapshot, intervals in merged_intervals.items()
-        }
+        snapshots_by_id = {s.snapshot_id: s for s in merged_intervals}
+
         snapshot_batches: t.Dict[Snapshot, Intervals] = {}
-        all_unready_intervals: t.Dict[str, set[Interval]] = {}
+        all_unready_intervals: t.Dict[str, Intervals] = {}
+
+        from sqlmesh.core.context import ExecutionContext
+
         for snapshot_id in dag:
-            if snapshot_id not in snapshot_intervals:
+            snapshot = snapshots_by_id.get(snapshot_id)
+            if snapshot is None:
                 continue
-            snapshot, intervals = snapshot_intervals[snapshot_id]
-            unready = set(intervals)
 
-            from sqlmesh.core.context import ExecutionContext
+            has_signals = snapshot.is_model and any(name for name, _ in snapshot.model.signals)
 
-            adapter = self.snapshot_evaluator.get_adapter(snapshot.model_gateway)
-
-            parent_intervals: Intervals = []
-            for parent_id in snapshot.parents:
-                parent_snapshot, _ = snapshot_intervals.get(parent_id, (None, []))
-                if not parent_snapshot or parent_snapshot.is_external:
-                    continue
-
-                parent_intervals.extend(snapshot_batches[parent_snapshot])
-
-            context = ExecutionContext(
-                adapter,
-                self.snapshots_by_name,
-                deployability_index,
-                default_dialect=adapter.dialect,
-                default_catalog=self.default_catalog,
-                is_restatement=is_restatement,
-                parent_intervals=parent_intervals,
-            )
-
-            intervals = self._check_ready_intervals(
-                snapshot,
-                intervals,
-                context,
-                environment_naming_info,
-            )
-            unready -= set(intervals)
-
+            inherited: Intervals = []
             for parent in snapshot.parents:
                 if parent.name in all_unready_intervals:
-                    unready.update(all_unready_intervals[parent.name])
+                    inherited.extend(all_unready_intervals[parent.name])
 
-            all_unready_intervals[snapshot.name] = unready
+            if not has_signals and not inherited:
+                # Fast path: no signals and no inherited unready intervals, so no
+                # per-unit granularity is needed. Batch boundaries are computed by
+                # stepping the cron batch_size ticks at a time.
+                all_unready_intervals[snapshot.name] = []
+                snapshot_batches[snapshot] = [
+                    b
+                    for r in merged_intervals[snapshot]
+                    for b in expand_range_batched(
+                        *r, snapshot.node.interval_unit, snapshot.node.batch_size
+                    )
+                ]
+                continue
+
+            # Slow path: signals may drop intervals, or gaps are inherited from
+            # parents, so expand to per-unit intervals.
+            intervals = [
+                i
+                for r in merged_intervals[snapshot]
+                for i in _expand_range_as_interval(*r, snapshot.node.interval_unit)
+            ]
+
+            unready: Intervals = []
+            if has_signals:
+                adapter = self.snapshot_evaluator.get_adapter(snapshot.model_gateway)
+
+                parent_intervals: Intervals = []
+                for parent_id in snapshot.parents:
+                    parent_snapshot = snapshots_by_id.get(parent_id)
+                    if not parent_snapshot or parent_snapshot.is_external:
+                        continue
+                    parent_intervals.extend(snapshot_batches[parent_snapshot])
+
+                context = ExecutionContext(
+                    adapter,
+                    self.snapshots_by_name,
+                    deployability_index,
+                    default_dialect=adapter.dialect,
+                    default_catalog=self.default_catalog,
+                    is_restatement=is_restatement,
+                    parent_intervals=parent_intervals,
+                )
+
+                intervals_before = intervals
+                intervals = self._check_ready_intervals(
+                    snapshot,
+                    intervals,
+                    context,
+                    environment_naming_info,
+                )
+                unready = interval_diff(intervals_before, merge_intervals(intervals))
+
+            inherited.extend(unready)
+            all_unready_intervals[snapshot.name] = merge_intervals(inherited)
 
             batches = []
             batch_size = snapshot.node.batch_size
             next_batch: t.List[t.Tuple[int, int]] = []
 
             for interval in interval_diff(
-                intervals, merge_intervals(unready), uninterrupted=snapshot.depends_on_past
+                intervals,
+                all_unready_intervals[snapshot.name],
+                uninterrupted=snapshot.depends_on_past,
             ):
                 if (batch_size and len(next_batch) >= batch_size) or (
                     next_batch and interval[0] != next_batch[-1][-1]
@@ -1193,4 +1215,4 @@ def _expand_range_as_interval(
     start_ts: int, end_ts: int, interval_unit: IntervalUnit
 ) -> t.List[Interval]:
     values = expand_range(start_ts, end_ts, interval_unit)
-    return [(values[i], values[i + 1]) for i in range(len(values) - 1)]
+    return list(zip(values, values[1:]))
