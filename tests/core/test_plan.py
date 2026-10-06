@@ -4164,12 +4164,13 @@ def test_plan_ignore_cron_flag(make_snapshot):
     ]
 
 
-def test_indirect_change_to_materialized_view_is_breaking(make_snapshot):
+@pytest.mark.parametrize("materialized", [False, True])
+def test_indirect_change_to_view_is_breaking(make_snapshot, materialized: bool):
     snapshot_a_old = make_snapshot(
         SqlModel(
             name="a",
             query=parse_one("select 1 as col_a"),
-            kind=ViewKind(materialized=True),
+            kind=ViewKind(materialized=materialized),
         )
     )
     snapshot_a_old.categorize_as(SnapshotChangeCategory.BREAKING)
@@ -4178,7 +4179,7 @@ def test_indirect_change_to_materialized_view_is_breaking(make_snapshot):
         SqlModel(
             name="b",
             query=parse_one("select col_a from a"),
-            kind=ViewKind(materialized=True),
+            kind=ViewKind(materialized=materialized),
         ),
         nodes={'"a"': snapshot_a_old.model},
     )
@@ -4188,7 +4189,7 @@ def test_indirect_change_to_materialized_view_is_breaking(make_snapshot):
         SqlModel(
             name="a",
             query=parse_one("select 1 as col_a, 2 as col_b"),
-            kind=ViewKind(materialized=True),
+            kind=ViewKind(materialized=materialized),
         )
     )
 
@@ -4234,7 +4235,8 @@ def test_indirect_change_to_materialized_view_is_breaking(make_snapshot):
     assert snapshot_b_new.change_category == SnapshotChangeCategory.INDIRECT_BREAKING
 
 
-def test_forward_only_indirect_change_to_materialized_view(make_snapshot):
+@pytest.mark.parametrize("materialized", [False, True])
+def test_forward_only_indirect_change_to_view(make_snapshot, materialized: bool):
     snapshot_a_old = make_snapshot(
         SqlModel(
             name="a",
@@ -4247,7 +4249,7 @@ def test_forward_only_indirect_change_to_materialized_view(make_snapshot):
         SqlModel(
             name="b",
             query=parse_one("select col_a from a"),
-            kind=ViewKind(materialized=True),
+            kind=ViewKind(materialized=materialized),
         ),
         nodes={'"a"': snapshot_a_old.model},
     )
@@ -4299,6 +4301,6 @@ def test_forward_only_indirect_change_to_materialized_view(make_snapshot):
 
     PlanBuilder(context_diff, forward_only=True).build()
 
-    # Forward-only indirect changes to MVs should not always be classified as indirect breaking.
+    # Forward-only indirect changes to views should not always be classified as indirect breaking.
     # Instead, we want to preserve the standard categorization.
     assert snapshot_b_new.change_category == SnapshotChangeCategory.INDIRECT_NON_BREAKING

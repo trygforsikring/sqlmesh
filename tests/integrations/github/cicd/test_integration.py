@@ -291,7 +291,7 @@ def test_merge_pr_has_non_breaking_change(
     )
     assert (
         """### Indirectly Modified
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
   **Kind:** VIEW [recreate view]"""
         in pr_env_summary
     )
@@ -327,10 +327,10 @@ def test_merge_pr_has_non_breaking_change(
      ON o.id = oi.order_id AND o.event_date = oi.event_date
   ```
   Indirectly Modified Children:
-    - `memory.sushi.top_waiters` (Indirect Non-breaking)
+    - `memory.sushi.top_waiters` (Indirect Breaking)
 """
     expected_prod_plan_indirectly_modified_summary = """**Indirectly Modified:**
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
 """
 
     assert prod_plan_preview_checks_runs[2]["output"]["title"] == "Prod Plan Preview"
@@ -503,7 +503,7 @@ def test_merge_pr_has_non_breaking_change_diff_start(
     )
     assert (
         """### Indirectly Modified
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
   **Kind:** VIEW [recreate view]"""
         in pr_env_summary
     )
@@ -540,10 +540,10 @@ def test_merge_pr_has_non_breaking_change_diff_start(
      ON o.id = oi.order_id AND o.event_date = oi.event_date
   ```
   Indirectly Modified Children:
-    - `memory.sushi.top_waiters` (Indirect Non-breaking)
+    - `memory.sushi.top_waiters` (Indirect Breaking)
 """
     expected_prod_plan_indirectly_modified_summary = """**Indirectly Modified:**
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
 """
 
     prod_plan_preview_summary = prod_plan_preview_checks_runs[2]["output"]["summary"]
@@ -1031,7 +1031,7 @@ def test_no_merge_since_no_deploy_signal(
     )
     assert (
         """### Indirectly Modified
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
   **Kind:** VIEW [recreate view]"""
         in pr_env_summary
     )
@@ -1067,10 +1067,10 @@ def test_no_merge_since_no_deploy_signal(
      ON o.id = oi.order_id AND o.event_date = oi.event_date
   ```
   Indirectly Modified Children:
-    - `memory.sushi.top_waiters` (Indirect Non-breaking)"""
+    - `memory.sushi.top_waiters` (Indirect Breaking)"""
 
     expected_prod_plan_indirectly_modified_summary = """**Indirectly Modified:**
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
 """
 
     assert prod_plan_preview_checks_runs[2]["output"]["title"] == "Prod Plan Preview"
@@ -1234,7 +1234,7 @@ def test_no_merge_since_no_deploy_signal_no_approvers_defined(
     )
     assert (
         """### Indirectly Modified
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
   **Kind:** VIEW [recreate view]"""
         in pr_env_summary
     )
@@ -1269,10 +1269,10 @@ def test_no_merge_since_no_deploy_signal_no_approvers_defined(
      ON o.id = oi.order_id AND o.event_date = oi.event_date
   ```
   Indirectly Modified Children:
-    - `memory.sushi.top_waiters` (Indirect Non-breaking)
+    - `memory.sushi.top_waiters` (Indirect Breaking)
 """
     expected_prod_plan_indirectly_modified_summary = """**Indirectly Modified:**
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
 """
     assert prod_plan_preview_checks_runs[2]["output"]["title"] == "Prod Plan Preview"
     prod_plan_preview_summary = prod_plan_preview_checks_runs[2]["output"]["summary"]
@@ -1418,7 +1418,7 @@ def test_deploy_comment_pre_categorized(
     )
     assert (
         """### Indirectly Modified
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
   **Kind:** VIEW [recreate view]"""
         in pr_env_summary
     )
@@ -1453,10 +1453,10 @@ def test_deploy_comment_pre_categorized(
      ON o.id = oi.order_id AND o.event_date = oi.event_date
   ```
   Indirectly Modified Children:
-    - `memory.sushi.top_waiters` (Indirect Non-breaking)
+    - `memory.sushi.top_waiters` (Indirect Breaking)
 """
     expected_prod_plan_indirectly_modified_summary = """**Indirectly Modified:**
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
 """
     assert prod_plan_preview_checks_runs[2]["output"]["title"] == "Prod Plan Preview"
     prod_plan_preview_summary = prod_plan_preview_checks_runs[2]["output"]["summary"]
@@ -2343,7 +2343,7 @@ def test_has_required_approval_but_not_base_branch(
     )
     assert (
         """### Indirectly Modified
-- `memory.sushi.top_waiters` (Indirect Non-breaking)
+- `memory.sushi.top_waiters` (Indirect Breaking)
   **Kind:** VIEW [recreate view]"""
         in pr_env_summary
     )
@@ -2378,10 +2378,10 @@ def test_has_required_approval_but_not_base_branch(
      ON o.id = oi.order_id AND o.event_date = oi.event_date
   ```
   Indirectly Modified Children:
-    - `memory.sushi.top_waiters` (Indirect Non-breaking)"""
+    - `memory.sushi.top_waiters` (Indirect Breaking)"""
 
     expected_prod_plan_indirectly_modified_summary = """**Indirectly Modified:**
-- `memory.sushi.top_waiters` (Indirect Non-breaking)"""
+- `memory.sushi.top_waiters` (Indirect Breaking)"""
 
     assert prod_plan_preview_checks_runs[2]["output"]["title"] == "Prod Plan Preview"
     prod_plan_preview_summary = prod_plan_preview_checks_runs[2]["output"]["summary"]

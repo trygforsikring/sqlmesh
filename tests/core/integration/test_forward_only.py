@@ -18,7 +18,7 @@ from sqlmesh.core.plan import SnapshotIntervals
 from sqlmesh.core.snapshot import (
     SnapshotChangeCategory,
 )
-from sqlmesh.utils.date import to_datetime, to_timestamp
+from sqlmesh.utils.date import to_timestamp
 from tests.core.integration.utils import add_projection_to_model
 
 pytestmark = pytest.mark.slow
@@ -187,13 +187,31 @@ def test_forward_only_model_regular_plan(init_and_plan_context: t.Callable):
     )
     assert (
         plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert plan.context_diff.snapshots[snapshot.snapshot_id].is_forward_only
-    assert plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].is_forward_only
+    # Views don't inherit forward-only for indirect changes so they can get a
+    # new physical version before promotion.
+    assert not plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].is_forward_only
 
-    assert plan.start == to_datetime("2023-01-01")
-    assert not plan.missing_intervals
+    # plan.start can be stored as either a datetime or an internal timestamp depending on the plan path.
+    assert to_timestamp(plan.start) == to_timestamp("2023-01-01")
+    # Indirect-breaking views get a new physical version, so the initial dev plan
+    # needs to populate the full interval range for the downstream view.
+    assert plan.missing_intervals == [
+        SnapshotIntervals(
+            snapshot_id=top_waiters_snapshot.snapshot_id,
+            intervals=[
+                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
+                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
+                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
+                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
+                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
+                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
+                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
+            ],
+        ),
+    ]
 
     context.apply(plan)
 
@@ -207,15 +225,12 @@ def test_forward_only_model_regular_plan(init_and_plan_context: t.Callable):
         "dev", skip_tests=True, restate_models=[model_name], enable_preview=False
     )
     plan_builder.set_start("2023-01-06")
+    # Restatement plans respect the explicit start override for both the changed
+    # forward-only model and the indirect-breaking downstream view.
     assert plan_builder.build().missing_intervals == [
         SnapshotIntervals(
             snapshot_id=top_waiters_snapshot.snapshot_id,
             intervals=[
-                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
-                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
-                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
-                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
-                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
                 (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
                 (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
             ],
@@ -235,12 +250,6 @@ def test_forward_only_model_regular_plan(init_and_plan_context: t.Callable):
         SnapshotIntervals(
             snapshot_id=top_waiters_snapshot.snapshot_id,
             intervals=[
-                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
-                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
-                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
-                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
-                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
-                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
                 (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
             ],
         ),
@@ -261,7 +270,22 @@ def test_forward_only_model_regular_plan(init_and_plan_context: t.Callable):
 
     # Promote changes to prod
     prod_plan = context.plan_builder(skip_tests=True).build()
-    assert not prod_plan.missing_intervals
+    # Prod promotion also needs the full interval range for the new downstream
+    # view version before updating the virtual layer.
+    assert prod_plan.missing_intervals == [
+        SnapshotIntervals(
+            snapshot_id=top_waiters_snapshot.snapshot_id,
+            intervals=[
+                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
+                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
+                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
+                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
+                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
+                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
+                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
+            ],
+        ),
+    ]
 
     context.apply(prod_plan)
 
@@ -296,13 +320,21 @@ def test_forward_only_model_regular_plan_preview_enabled(init_and_plan_context: 
     )
     assert (
         plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert plan.context_diff.snapshots[snapshot.snapshot_id].is_forward_only
-    assert plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].is_forward_only
+    # Views don't inherit forward-only for indirect changes so they can get a
+    # new physical version before promotion.
+    assert not plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].is_forward_only
 
     assert to_timestamp(plan.start) == to_timestamp("2023-01-07")
     assert plan.missing_intervals == [
+        SnapshotIntervals(
+            snapshot_id=top_waiters_snapshot.snapshot_id,
+            intervals=[
+                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
+            ],
+        ),
         SnapshotIntervals(
             snapshot_id=snapshot.snapshot_id,
             intervals=[
@@ -620,11 +652,28 @@ def test_forward_only_parent_created_in_dev_child_created_in_prod(
     )
     assert (
         plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
-    assert all(s.is_forward_only for s in plan.new_snapshots)
-    assert plan.start == to_datetime("2023-01-01")
-    assert not plan.missing_intervals
+    assert plan.context_diff.snapshots[waiter_revenue_by_day_snapshot.snapshot_id].is_forward_only
+    # Views don't inherit forward-only for indirect changes so they can get a
+    # new physical version before promotion.
+    assert not plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].is_forward_only
+    # plan.start can be stored as either a datetime or an internal timestamp depending on the plan path.
+    assert to_timestamp(plan.start) == to_timestamp("2023-01-01")
+    assert plan.missing_intervals == [
+        SnapshotIntervals(
+            snapshot_id=top_waiters_snapshot.snapshot_id,
+            intervals=[
+                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
+                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
+                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
+                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
+                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
+                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
+                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
+            ],
+        ),
+    ]
 
     context.apply(plan)
 
@@ -982,9 +1031,14 @@ def test_metadata_change_after_forward_only_results_in_migration(init_and_plan_c
     model = model.copy(update={"kind": model.kind.copy(update={"forward_only": True})})
     model = add_projection_to_model(t.cast(SqlModel, model))
     context.upsert_model(model)
+    snapshot = context.get_snapshot(model, raise_if_missing=True)
+    top_waiters_snapshot = context.get_snapshot("sushi.top_waiters", raise_if_missing=True)
     plan = context.plan("dev", skip_tests=True, auto_apply=True, no_prompts=True)
     assert len(plan.new_snapshots) == 2
-    assert all(s.is_forward_only for s in plan.new_snapshots)
+    assert plan.snapshots[snapshot.snapshot_id].is_forward_only
+    # Views don't inherit forward-only for indirect changes so they can get a
+    # new physical version before promotion.
+    assert not plan.snapshots[top_waiters_snapshot.snapshot_id].is_forward_only
 
     # Follow-up with a metadata change in the same environment
     model = model.copy(update={"owner": "new_owner"})
@@ -1037,7 +1091,7 @@ def test_indirect_non_breaking_downstream_of_forward_only(init_and_plan_context:
     )
     assert (
         plan.context_diff.snapshots[top_waiter_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert plan.context_diff.snapshots[forward_only_snapshot.snapshot_id].is_forward_only
     assert not plan.context_diff.snapshots[non_breaking_snapshot.snapshot_id].is_forward_only
@@ -1190,9 +1244,10 @@ def test_indirect_non_breaking_view_model_non_representative_snapshot(
     )
     assert (
         dev_plan.snapshots[view_downstream_model_snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
-    assert not dev_plan.missing_intervals
+    assert len(dev_plan.missing_intervals) == 1
+    assert dev_plan.missing_intervals[0].snapshot_id == view_downstream_model_snapshot_id
 
     # Make a follow-up breaking change to the downstream full model.
     new_full_downstream_model_expressions = d.parse(
@@ -1254,7 +1309,7 @@ def test_indirect_non_breaking_view_model_non_representative_snapshot(
     )
     assert (
         dev_plan.snapshots[view_downstream_model_snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
 
     # Deploy changes to prod
@@ -1324,7 +1379,7 @@ def test_indirect_non_breaking_view_model_non_representative_snapshot_migration(
 
     context.plan(auto_apply=True, no_prompts=True, skip_tests=True)
 
-    # Make sure the downstrean indirect non-breaking view is available in prod
+    # Make sure the downstream indirectly modified view is available in prod.
     count = context.engine_adapter.fetchone("SELECT COUNT(*) FROM memory.sushi.downstream_view_b")[
         0
     ]
