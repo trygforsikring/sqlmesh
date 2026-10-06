@@ -3350,4 +3350,6 @@ def test_grants_through_plan_apply(sushi_context, mocker):
 
     # plan for prod
     sushi_context.plan(no_prompts=True, auto_apply=True)
-    assert sync_grants_mock.call_count == 2
+    # The indirectly modified downstream view is now categorized as indirect breaking, so
+    # its new physical version is created in dev. Prod promotion only updates the virtual layer.
+    assert sync_grants_mock.call_count == 1

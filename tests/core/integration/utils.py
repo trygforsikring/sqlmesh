@@ -270,8 +270,13 @@ def validate_query_change(
         models_same = not_modified + directly_modified + indirectly_modified
         models_different = []
     else:
-        models_same = not_modified + indirectly_modified
-        models_different = directly_modified
+        # Indirectly modified views are categorized as indirect breaking, so
+        # they get a new physical version unlike other indirect snapshots.
+        indirectly_modified_views = ['"memory"."sushi"."top_waiters"']
+        models_same = not_modified + [
+            name for name in indirectly_modified if name not in indirectly_modified_views
+        ]
+        models_different = directly_modified + indirectly_modified_views
 
     def _validate_plan(context, plan):
         validate_plan_changes(plan, modified=directly_modified + indirectly_modified)

@@ -1135,7 +1135,17 @@ def test_plan_snapshot_table_exists_for_promoted_snapshot(init_and_plan_context:
         no_prompts=True,
         skip_tests=True,
     )
-    assert context.engine_adapter.table_exists(top_waiters_snapshot.table_name())
+    # In case of an indirect-breaking change to a view, the view gets a new physical version before promotion, so the
+    # original snapshot object points at the dropped version.
+    prod_environment = context.state_reader.get_environment(c.PROD)
+    assert prod_environment
+    promoted_top_waiters_snapshot = next(
+        snapshot
+        for snapshot in prod_environment.promoted_snapshots
+        if snapshot.name == top_waiters_snapshot.name
+    )
+    assert promoted_top_waiters_snapshot.version != top_waiters_snapshot.version
+    assert context.engine_adapter.table_exists(promoted_top_waiters_snapshot.table_name())
 
 
 def test_plan_twice_with_star_macro_yields_no_diff(tmp_path: Path):
@@ -1353,7 +1363,9 @@ def test_rebase_two_changed_parents(
     assert direct_child_snapshot.change_category == expected_child_category
 
     indirect_child_snapshot = plan.snapshots[context.get_snapshot("sushi.top_waiters").snapshot_id]
-    assert indirect_child_snapshot.change_category == expected_child_category
+    # top_waiters is a view, so indirect parent changes are treated as breaking
+    # and get a new physical version instead of reusing the existing one.
+    assert indirect_child_snapshot.change_category == SnapshotChangeCategory.INDIRECT_BREAKING
 
 
 @pytest.mark.parametrize(

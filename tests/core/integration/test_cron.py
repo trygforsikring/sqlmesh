@@ -121,12 +121,24 @@ def test_cron_not_aligned_with_day_boundary_new_model(init_and_plan_context: t.C
     context.upsert_model(existing_model)
 
     plan = context.plan_builder("dev", skip_tests=True, enable_preview=True).build()
+    # The new model's 8am cron excludes the in-progress 2023-01-07 interval at
+    # midnight, while the changed daily model and its indirect-breaking view
+    # both need the two complete daily intervals.
     assert plan.missing_intervals == [
         SnapshotIntervals(
             snapshot_id=context.get_snapshot(
                 "memory.sushi.new_model", raise_if_missing=True
             ).snapshot_id,
             intervals=[(to_timestamp("2023-01-06"), to_timestamp("2023-01-07"))],
+        ),
+        SnapshotIntervals(
+            snapshot_id=context.get_snapshot(
+                "sushi.top_waiters", raise_if_missing=True
+            ).snapshot_id,
+            intervals=[
+                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
+                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
+            ],
         ),
         SnapshotIntervals(
             snapshot_id=context.get_snapshot(
