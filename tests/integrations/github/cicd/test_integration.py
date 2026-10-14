@@ -1781,13 +1781,13 @@ def test_overlapping_changes_models(
     )
     assert (
         """### Indirectly Modified
-- `memory.sushi.active_customers` (Indirect Non-breaking)
+- `memory.sushi.active_customers` (Indirect Breaking)
   **Kind:** CUSTOM [full refresh]
 
-- `memory.sushi.count_customers_active` (Indirect Non-breaking)
+- `memory.sushi.count_customers_active` (Indirect Breaking)
   **Kind:** FULL [full refresh]
 
-- `memory.sushi.count_customers_inactive` (Indirect Non-breaking)
+- `memory.sushi.count_customers_inactive` (Indirect Breaking)
   **Kind:** FULL [full refresh]
 
 - `memory.sushi.waiter_as_customer_by_day` (Indirect Breaking)
@@ -1827,9 +1827,9 @@ def test_overlapping_changes_models(
      WITH current_marketing AS (
   ```
   Indirectly Modified Children:
-    - `memory.sushi.active_customers` (Indirect Non-breaking)
-    - `memory.sushi.count_customers_active` (Indirect Non-breaking)
-    - `memory.sushi.count_customers_inactive` (Indirect Non-breaking)
+    - `memory.sushi.active_customers` (Indirect Breaking)
+    - `memory.sushi.count_customers_active` (Indirect Breaking)
+    - `memory.sushi.count_customers_inactive` (Indirect Breaking)
     - `memory.sushi.waiter_as_customer_by_day` (Indirect Breaking)
 
 
@@ -1840,9 +1840,9 @@ def test_overlapping_changes_models(
     - `memory.sushi.waiter_as_customer_by_day` (Indirect Breaking)"""
 
     expected_prod_plan_indirectly_modified_summary = """**Indirectly Modified:**
-- `memory.sushi.active_customers` (Indirect Non-breaking)
-- `memory.sushi.count_customers_active` (Indirect Non-breaking)
-- `memory.sushi.count_customers_inactive` (Indirect Non-breaking)
+- `memory.sushi.active_customers` (Indirect Breaking)
+- `memory.sushi.count_customers_active` (Indirect Breaking)
+- `memory.sushi.count_customers_inactive` (Indirect Breaking)
 - `memory.sushi.waiter_as_customer_by_day` (Indirect Breaking)"""
 
     assert prod_plan_preview_checks_runs[2]["output"]["title"] == "Prod Plan Preview"

@@ -458,26 +458,37 @@ def test_full_history_restatement_model_regular_plan_preview_enabled(
     )
     assert (
         plan.context_diff.snapshots[customers_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert (
         plan.context_diff.snapshots[active_customers_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert (
         plan.context_diff.snapshots[waiter_as_customer_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
-    assert all(s.is_forward_only for s in plan.new_snapshots)
+    assert plan.context_diff.snapshots[snapshot.snapshot_id].is_forward_only
+    assert all(
+        not s.is_forward_only for s in plan.new_snapshots if s.snapshot_id != snapshot.snapshot_id
+    )
 
     assert to_timestamp(plan.start) == to_timestamp("2023-01-07")
     assert plan.missing_intervals == [
         SnapshotIntervals(
-            snapshot_id=snapshot.snapshot_id,
+            snapshot_id=context.get_snapshot(model_name).snapshot_id,
             intervals=[
                 (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
             ],
-        ),
+        )
+        for model_name in [
+            "sushi.active_customers",
+            "sushi.count_customers_active",
+            "sushi.count_customers_inactive",
+            "sushi.customers",
+            "sushi.marketing",
+            "sushi.waiter_as_customer_by_day",
+        ]
     ]
 
     context.apply(plan)
@@ -846,7 +857,7 @@ def test_non_breaking_change_after_forward_only_in_dev(
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC")
-def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_context: t.Callable):
+def test_indirect_breaking_change_after_forward_only_in_dev(init_and_plan_context: t.Callable):
     context, _ = init_and_plan_context("examples/sushi")
     # Make sure that the most downstream model is a materialized model.
     model = context.get_model("sushi.top_waiters")
@@ -863,8 +874,9 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
 
     plan = context.plan_builder(
         "dev",
+        start="2023-01-01",
         skip_tests=True,
-        enable_preview=False,
+        enable_preview=True,
         categorizer_config=CategorizerConfig.all_full(),
     ).build()
     assert (
@@ -872,7 +884,13 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
         == SnapshotChangeCategory.BREAKING
     )
     assert plan.context_diff.snapshots[snapshot.snapshot_id].is_forward_only
-    assert not plan.requires_backfill
+    # Breaking downstream versions need the forward-only parent's preview data.
+    assert plan.requires_backfill
+    assert all(
+        s.change_category == SnapshotChangeCategory.INDIRECT_BREAKING and not s.is_forward_only
+        for s in plan.new_snapshots
+        if s.snapshot_id != snapshot.snapshot_id
+    )
     context.apply(plan)
 
     # Make a non-breaking change to a model.
@@ -921,30 +939,8 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
     )
     assert (
         plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
-    assert plan.start == to_timestamp("2023-01-01")
-    assert plan.missing_intervals == [
-        SnapshotIntervals(
-            snapshot_id=waiter_revenue_by_day_snapshot.snapshot_id,
-            intervals=[
-                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
-                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
-                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
-                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
-                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
-                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
-                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
-            ],
-        ),
-    ]
-
-    # Apply the upstream non-breaking changes.
-    context.apply(plan)
-    assert not context.plan_builder("dev", skip_tests=True).build().requires_backfill
-
-    # Deploy everything to prod.
-    plan = context.plan_builder("prod", skip_tests=True, enable_preview=False).build()
     assert plan.start == to_timestamp("2023-01-01")
     assert plan.missing_intervals == [
         SnapshotIntervals(
@@ -973,6 +969,36 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
         ),
     ]
 
+    # Apply the upstream non-breaking changes.
+    context.apply(plan)
+    assert not context.plan_builder("dev", skip_tests=True).build().requires_backfill
+
+    # Deploy everything to prod.
+    plan = context.plan_builder("prod", skip_tests=True, enable_preview=False).build()
+    assert plan.start == to_timestamp("2023-01-01")
+    assert plan.missing_intervals == [
+        SnapshotIntervals(
+            snapshot_id=context.get_snapshot(model_name).snapshot_id,
+            intervals=[
+                (to_timestamp(f"2023-01-{day:02d}"), to_timestamp(f"2023-01-{day + 1:02d}"))
+                for day in range(1, 8)
+            ],
+        )
+        for model_name in [
+            "sushi.active_customers",
+            "sushi.count_customers_active",
+            "sushi.count_customers_inactive",
+            "sushi.customer_revenue_by_day",
+            "sushi.customer_revenue_lifetime",
+            "sushi.customers",
+            "sushi.latest_order",
+            "sushi.order_items",
+            "sushi.top_waiters",
+            "sushi.waiter_as_customer_by_day",
+            "sushi.waiter_revenue_by_day",
+        ]
+    ]
+
     context.apply(plan)
     assert (
         not context.plan_builder("prod", skip_tests=True, enable_preview=False)
@@ -982,7 +1008,7 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC")
-def test_changes_downstream_of_indirect_non_breaking_snapshot_without_intervals(
+def test_changes_downstream_of_indirect_breaking_snapshot_without_intervals(
     init_and_plan_context: t.Callable,
 ):
     context, plan = init_and_plan_context("examples/sushi")
@@ -1013,12 +1039,12 @@ def test_changes_downstream_of_indirect_non_breaking_snapshot_without_intervals(
     context.upsert_model(downstream_model)
     plan = context.plan_builder("dev", skip_tests=True).build()
 
-    # If the parent is not representative then the child cannot be deployable
+    # The indirectly changed parent has its own version and is representative.
     deployability_index = plan.deployability_index
-    assert not deployability_index.is_representative(
+    assert deployability_index.is_representative(
         context.get_snapshot("sushi.waiter_revenue_by_day")
     )
-    assert not deployability_index.is_deployable(context.get_snapshot("sushi.top_waiters"))
+    assert deployability_index.is_deployable(context.get_snapshot("sushi.top_waiters"))
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC", tick=True)
@@ -1056,7 +1082,7 @@ def test_metadata_change_after_forward_only_results_in_migration(init_and_plan_c
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC")
-def test_indirect_non_breaking_downstream_of_forward_only(init_and_plan_context: t.Callable):
+def test_indirect_breaking_downstream_of_forward_only(init_and_plan_context: t.Callable):
     context, plan = init_and_plan_context("examples/sushi")
     context.apply(plan)
 
@@ -1077,8 +1103,9 @@ def test_indirect_non_breaking_downstream_of_forward_only(init_and_plan_context:
 
     plan = context.plan_builder(
         "dev",
+        start="2023-01-01",
         skip_tests=True,
-        enable_preview=False,
+        enable_preview=True,
         categorizer_config=CategorizerConfig.all_full(),
     ).build()
     assert (
@@ -1097,33 +1124,44 @@ def test_indirect_non_breaking_downstream_of_forward_only(init_and_plan_context:
     assert not plan.context_diff.snapshots[non_breaking_snapshot.snapshot_id].is_forward_only
     assert not plan.context_diff.snapshots[top_waiter_snapshot.snapshot_id].is_forward_only
 
-    assert plan.start == to_timestamp("2023-01-01")
-    assert plan.missing_intervals == [
-        SnapshotIntervals(
-            snapshot_id=top_waiter_snapshot.snapshot_id,
-            intervals=[
-                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
-                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
-                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
-                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
-                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
-                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
-                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
-            ],
-        ),
-        SnapshotIntervals(
-            snapshot_id=non_breaking_snapshot.snapshot_id,
-            intervals=[
-                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
-                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
-                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
-                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
-                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
-                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
-                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
-            ],
-        ),
+    assert to_timestamp(plan.start) == to_timestamp("2023-01-01")
+    backfilled_models = [
+        "sushi.active_customers",
+        "sushi.count_customers_active",
+        "sushi.count_customers_inactive",
+        "sushi.customer_revenue_by_day",
+        "sushi.customer_revenue_lifetime",
+        "sushi.customers",
+        "sushi.latest_order",
+        "sushi.order_items",
+        "sushi.top_waiters",
+        "sushi.waiter_as_customer_by_day",
+        "sushi.waiter_revenue_by_day",
     ]
+    expected_missing_intervals = [
+        SnapshotIntervals(
+            snapshot_id=context.get_snapshot(model_name).snapshot_id,
+            intervals=[
+                (to_timestamp(f"2023-01-{day:02d}"), to_timestamp(f"2023-01-{day + 1:02d}"))
+                for day in range(1, 8)
+            ],
+        )
+        for model_name in backfilled_models
+    ]
+    # Preview the forward-only parent so its new downstream versions have data to read.
+    assert plan.missing_intervals == sorted(
+        expected_missing_intervals
+        + [
+            SnapshotIntervals(
+                snapshot_id=forward_only_snapshot.snapshot_id,
+                intervals=[
+                    (to_timestamp(f"2023-01-{day:02d}"), to_timestamp(f"2023-01-{day + 1:02d}"))
+                    for day in range(1, 8)
+                ],
+            )
+        ],
+        key=lambda intervals: intervals.snapshot_id.name,
+    )
 
     context.apply(plan)
     assert (
@@ -1134,33 +1172,8 @@ def test_indirect_non_breaking_downstream_of_forward_only(init_and_plan_context:
 
     # Deploy everything to prod.
     plan = context.plan_builder("prod", skip_tests=True).build()
-    assert plan.start == to_timestamp("2023-01-01")
-    assert plan.missing_intervals == [
-        SnapshotIntervals(
-            snapshot_id=top_waiter_snapshot.snapshot_id,
-            intervals=[
-                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
-                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
-                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
-                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
-                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
-                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
-                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
-            ],
-        ),
-        SnapshotIntervals(
-            snapshot_id=non_breaking_snapshot.snapshot_id,
-            intervals=[
-                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
-                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
-                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
-                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
-                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
-                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
-                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
-            ],
-        ),
-    ]
+    assert to_timestamp(plan.start) == to_timestamp("2023-01-01")
+    assert plan.missing_intervals == expected_missing_intervals
 
     context.apply(plan)
     assert (
@@ -1240,14 +1253,15 @@ def test_indirect_non_breaking_view_model_non_representative_snapshot(
     )
     assert (
         dev_plan.snapshots[full_downstream_model_snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert (
         dev_plan.snapshots[view_downstream_model_snapshot_id].change_category
         == SnapshotChangeCategory.INDIRECT_BREAKING
     )
-    assert len(dev_plan.missing_intervals) == 1
-    assert dev_plan.missing_intervals[0].snapshot_id == view_downstream_model_snapshot_id
+    assert len(dev_plan.missing_intervals) == 2
+    assert dev_plan.missing_intervals[0].snapshot_id == full_downstream_model_snapshot_id
+    assert dev_plan.missing_intervals[1].snapshot_id == view_downstream_model_snapshot_id
 
     # Make a follow-up breaking change to the downstream full model.
     new_full_downstream_model_expressions = d.parse(

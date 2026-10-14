@@ -608,7 +608,7 @@ def test_plan_nonbreaking(runner, tmp_path):
     assert "Differences from the `prod` environment" in result.output
     assert "+  'a' AS new_col" in result.output
     assert "Directly Modified: sqlmesh_example.incremental_model (Non-breaking)" in result.output
-    assert "sqlmesh_example.full_model (Indirect Non-breaking)" in result.output
+    assert "sqlmesh_example.full_model (Indirect Breaking)" in result.output
     assert "sqlmesh_example.incremental_model   [insert" in result.output
     assert "sqlmesh_example.full_model   [full refresh" not in result.output
     assert_backfill_success(result)

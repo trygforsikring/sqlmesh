@@ -1155,7 +1155,11 @@ def test_plan_start_ahead_of_end(copy_to_temp_path):
         )
         model = load_sql_based_model(expression, default_catalog=context.default_catalog)
         context.upsert_model(model)
-        context.plan("prod", no_prompts=True, auto_apply=True)
+        # Other indirectly changed models now require backfill. Keep this scenario focused
+        # on creating an empty table for the model whose start is ahead of the loaded end.
+        plan = context.plan("prod", skip_backfill=True, no_prompts=True, auto_apply=True)
+        hourly_snapshot_id = context.get_snapshot("sushi.hourly", raise_if_missing=True).snapshot_id
+        assert all(i.snapshot_id != hourly_snapshot_id for i in plan.missing_intervals)
         # Since the new start is ahead of the latest end loaded for prod, the table is deployed as empty
         # This isn't considered a gap since prod has not loaded these intervals yet
         # As a results the max interval end is unchanged and the table is empty
