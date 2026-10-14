@@ -566,7 +566,7 @@ def test_auto_categorization(sushi_context: Context):
         sushi_context.get_snapshot(
             "sushi.waiter_as_customer_by_day", raise_if_missing=True
         ).change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert (
         sushi_context.get_snapshot(
@@ -576,5 +576,5 @@ def test_auto_categorization(sushi_context: Context):
     )
     assert (
         sushi_context.get_snapshot("sushi.waiter_as_customer_by_day", raise_if_missing=True).version
-        == version
+        != version
     )

@@ -81,7 +81,7 @@ def test_auto_categorization(sushi_context: Context):
         sushi_context.get_snapshot(
             "sushi.waiter_as_customer_by_day", raise_if_missing=True
         ).change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert (
         sushi_context.get_snapshot(
@@ -91,12 +91,12 @@ def test_auto_categorization(sushi_context: Context):
     )
     assert (
         sushi_context.get_snapshot("sushi.waiter_as_customer_by_day", raise_if_missing=True).version
-        == version
+        != version
     )
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC")
-def test_breaking_only_impacts_immediate_children(init_and_plan_context: t.Callable):
+def test_breaking_impacts_all_descendants(init_and_plan_context: t.Callable):
     context, _ = init_and_plan_context("examples/sushi")
     context.upsert_model(context.get_model("sushi.top_waiters").copy(update={"kind": FullKind()}))
     context.plan("prod", skip_tests=True, auto_apply=True, no_prompts=True)
@@ -124,10 +124,10 @@ def test_breaking_only_impacts_immediate_children(init_and_plan_context: t.Calla
     )
     assert (
         plan.context_diff.snapshots[top_waiter_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert plan.start == to_timestamp("2023-01-01")
-    assert not any(i.snapshot_id == top_waiter_snapshot.snapshot_id for i in plan.missing_intervals)
+    assert any(i.snapshot_id == top_waiter_snapshot.snapshot_id for i in plan.missing_intervals)
 
     context.apply(plan)
     assert (
@@ -392,7 +392,7 @@ def test_no_override(sushi_context: Context) -> None:
     assert waiter_revenue.is_new_version
     plan_builder.set_choice(items, SnapshotChangeCategory.NON_BREAKING)
     plan_builder.build()
-    assert not waiter_revenue.is_new_version
+    assert waiter_revenue.is_new_version
 
 
 @pytest.mark.parametrize(
@@ -481,7 +481,7 @@ def test_revert_after_downstream_change(sushi_context: Context):
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC")
-def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_context: t.Callable):
+def test_indirect_breaking_change_after_forward_only_in_dev(init_and_plan_context: t.Callable):
     context, _ = init_and_plan_context("examples/sushi")
     # Make sure that the most downstream model is a materialized model.
     model = context.get_model("sushi.top_waiters")
@@ -498,8 +498,9 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
 
     plan = context.plan_builder(
         "dev",
+        start="2023-01-01",
         skip_tests=True,
-        enable_preview=False,
+        enable_preview=True,
         categorizer_config=CategorizerConfig.all_full(),
     ).build()
     assert (
@@ -507,7 +508,13 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
         == SnapshotChangeCategory.BREAKING
     )
     assert plan.context_diff.snapshots[snapshot.snapshot_id].is_forward_only
-    assert not plan.requires_backfill
+    # Breaking downstream versions need the forward-only parent's preview data.
+    assert plan.requires_backfill
+    assert all(
+        s.change_category == SnapshotChangeCategory.INDIRECT_BREAKING and not s.is_forward_only
+        for s in plan.new_snapshots
+        if s.snapshot_id != snapshot.snapshot_id
+    )
     context.apply(plan)
 
     # Make a non-breaking change to a model.
@@ -556,30 +563,8 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
     )
     assert (
         plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
-    assert plan.start == to_timestamp("2023-01-01")
-    assert plan.missing_intervals == [
-        SnapshotIntervals(
-            snapshot_id=waiter_revenue_by_day_snapshot.snapshot_id,
-            intervals=[
-                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
-                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
-                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
-                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
-                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
-                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
-                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
-            ],
-        ),
-    ]
-
-    # Apply the upstream non-breaking changes.
-    context.apply(plan)
-    assert not context.plan_builder("dev", skip_tests=True).build().requires_backfill
-
-    # Deploy everything to prod.
-    plan = context.plan_builder("prod", skip_tests=True, enable_preview=False).build()
     assert plan.start == to_timestamp("2023-01-01")
     assert plan.missing_intervals == [
         SnapshotIntervals(
@@ -606,6 +591,36 @@ def test_indirect_non_breaking_change_after_forward_only_in_dev(init_and_plan_co
                 (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
             ],
         ),
+    ]
+
+    # Apply the upstream non-breaking changes.
+    context.apply(plan)
+    assert not context.plan_builder("dev", skip_tests=True).build().requires_backfill
+
+    # Deploy everything to prod.
+    plan = context.plan_builder("prod", skip_tests=True, enable_preview=False).build()
+    assert plan.start == to_timestamp("2023-01-01")
+    assert plan.missing_intervals == [
+        SnapshotIntervals(
+            snapshot_id=context.get_snapshot(model_name).snapshot_id,
+            intervals=[
+                (to_timestamp(f"2023-01-{day:02d}"), to_timestamp(f"2023-01-{day + 1:02d}"))
+                for day in range(1, 8)
+            ],
+        )
+        for model_name in [
+            "sushi.active_customers",
+            "sushi.count_customers_active",
+            "sushi.count_customers_inactive",
+            "sushi.customer_revenue_by_day",
+            "sushi.customer_revenue_lifetime",
+            "sushi.customers",
+            "sushi.latest_order",
+            "sushi.order_items",
+            "sushi.top_waiters",
+            "sushi.waiter_as_customer_by_day",
+            "sushi.waiter_revenue_by_day",
+        ]
     ]
 
     context.apply(plan)
@@ -717,10 +732,22 @@ def test_plan_set_choice_is_reflected_in_missing_intervals(init_and_plan_context
     )
     assert (
         plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert plan.start == to_timestamp("2023-01-01")
     assert plan.missing_intervals == [
+        SnapshotIntervals(
+            snapshot_id=top_waiters_snapshot.snapshot_id,
+            intervals=[
+                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
+                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
+                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
+                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
+                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
+                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
+                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
+            ],
+        ),
         SnapshotIntervals(
             snapshot_id=snapshot.snapshot_id,
             intervals=[
@@ -784,9 +811,21 @@ def test_plan_set_choice_is_reflected_in_missing_intervals(init_and_plan_context
     )
     assert (
         plan.context_diff.snapshots[top_waiters_snapshot.snapshot_id].change_category
-        == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        == SnapshotChangeCategory.INDIRECT_BREAKING
     )
     assert plan.missing_intervals == [
+        SnapshotIntervals(
+            snapshot_id=top_waiters_snapshot.snapshot_id,
+            intervals=[
+                (to_timestamp("2023-01-01"), to_timestamp("2023-01-02")),
+                (to_timestamp("2023-01-02"), to_timestamp("2023-01-03")),
+                (to_timestamp("2023-01-03"), to_timestamp("2023-01-04")),
+                (to_timestamp("2023-01-04"), to_timestamp("2023-01-05")),
+                (to_timestamp("2023-01-05"), to_timestamp("2023-01-06")),
+                (to_timestamp("2023-01-06"), to_timestamp("2023-01-07")),
+                (to_timestamp("2023-01-07"), to_timestamp("2023-01-08")),
+            ],
+        ),
         SnapshotIntervals(
             snapshot_id=snapshot.snapshot_id,
             intervals=[
@@ -1285,12 +1324,12 @@ def execute(
         (
             SnapshotChangeCategory.NON_BREAKING,
             SnapshotChangeCategory.NON_BREAKING,
-            SnapshotChangeCategory.INDIRECT_NON_BREAKING,
+            SnapshotChangeCategory.INDIRECT_BREAKING,
         ),
         (
             SnapshotChangeCategory.BREAKING,
             SnapshotChangeCategory.NON_BREAKING,
-            SnapshotChangeCategory.INDIRECT_NON_BREAKING,
+            SnapshotChangeCategory.INDIRECT_BREAKING,
         ),
         (
             SnapshotChangeCategory.NON_BREAKING,
@@ -1300,12 +1339,12 @@ def execute(
         (
             SnapshotChangeCategory.NON_BREAKING,
             SnapshotChangeCategory.METADATA,
-            SnapshotChangeCategory.METADATA,
+            SnapshotChangeCategory.INDIRECT_BREAKING,
         ),
         (
             SnapshotChangeCategory.BREAKING,
             SnapshotChangeCategory.METADATA,
-            SnapshotChangeCategory.METADATA,
+            SnapshotChangeCategory.INDIRECT_BREAKING,
         ),
         (
             SnapshotChangeCategory.METADATA,
@@ -1315,12 +1354,12 @@ def execute(
         (
             SnapshotChangeCategory.METADATA,
             SnapshotChangeCategory.NON_BREAKING,
-            SnapshotChangeCategory.INDIRECT_NON_BREAKING,
+            SnapshotChangeCategory.INDIRECT_BREAKING,
         ),
         (
             SnapshotChangeCategory.METADATA,
             SnapshotChangeCategory.METADATA,
-            SnapshotChangeCategory.METADATA,
+            SnapshotChangeCategory.INDIRECT_BREAKING,
         ),
     ],
 )
@@ -1363,7 +1402,7 @@ def test_rebase_two_changed_parents(
     assert direct_child_snapshot.change_category == expected_child_category
 
     indirect_child_snapshot = plan.snapshots[context.get_snapshot("sushi.top_waiters").snapshot_id]
-    # top_waiters is a view, so indirect parent changes are treated as breaking
+    # All indirect parent changes are treated as breaking
     # and get a new physical version instead of reusing the existing one.
     assert indirect_child_snapshot.change_category == SnapshotChangeCategory.INDIRECT_BREAKING
 

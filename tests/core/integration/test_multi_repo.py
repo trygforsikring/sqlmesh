@@ -91,7 +91,7 @@ def test_multi(mocker):
         '"memory"."silver"."c"',
         '"memory"."silver"."d"',
     ]
-    assert len(plan.missing_intervals) == 3
+    assert len(plan.missing_intervals) == 5
     context.apply(plan)
     validate_apply_basics(context, c.PROD, plan.snapshots.values())
 
@@ -271,7 +271,7 @@ def test_multi_virtual_layer(copy_to_temp_path):
         '"db_1"."first_schema"."model_two"'
     ]
 
-    assert len(plan.missing_intervals) == 1
+    assert len(plan.missing_intervals) == 2
     assert (
         context.evaluate(
             "db_1.first_schema.model_one", start=now(), end=now(), execution_time=now()

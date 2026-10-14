@@ -20,6 +20,7 @@ from sqlmesh.core.model import (
     ExternalModel,
     FullKind,
     IncrementalByTimeRangeKind,
+    IncrementalByUniqueKeyKind,
     IncrementalUnmanagedKind,
     SeedKind,
     SeedModel,
@@ -4164,13 +4165,22 @@ def test_plan_ignore_cron_flag(make_snapshot):
     ]
 
 
-@pytest.mark.parametrize("materialized", [False, True])
-def test_indirect_change_to_view_is_breaking(make_snapshot, materialized: bool):
+@pytest.mark.parametrize(
+    "kind",
+    [
+        ViewKind(),
+        ViewKind(materialized=True),
+        FullKind(),
+        IncrementalByTimeRangeKind(time_column="ds"),
+        IncrementalByUniqueKeyKind(unique_key=["col_a"]),
+    ],
+)
+def test_indirect_change_is_breaking(make_snapshot, kind):
     snapshot_a_old = make_snapshot(
         SqlModel(
             name="a",
-            query=parse_one("select 1 as col_a"),
-            kind=ViewKind(materialized=materialized),
+            query=parse_one("select 1 as col_a, 1 as ds"),
+            kind=kind,
         )
     )
     snapshot_a_old.categorize_as(SnapshotChangeCategory.BREAKING)
@@ -4178,8 +4188,8 @@ def test_indirect_change_to_view_is_breaking(make_snapshot, materialized: bool):
     snapshot_b_old = make_snapshot(
         SqlModel(
             name="b",
-            query=parse_one("select col_a from a"),
-            kind=ViewKind(materialized=materialized),
+            query=parse_one("select col_a, ds from a"),
+            kind=kind,
         ),
         nodes={'"a"': snapshot_a_old.model},
     )
@@ -4188,8 +4198,8 @@ def test_indirect_change_to_view_is_breaking(make_snapshot, materialized: bool):
     snapshot_a_new = make_snapshot(
         SqlModel(
             name="a",
-            query=parse_one("select 1 as col_a, 2 as col_b"),
-            kind=ViewKind(materialized=materialized),
+            query=parse_one("select 1 as col_a, 1 as ds, 2 as col_b"),
+            kind=kind,
         )
     )
 
@@ -4232,15 +4242,28 @@ def test_indirect_change_to_view_is_breaking(make_snapshot, materialized: bool):
 
     PlanBuilder(context_diff, forward_only=False).build()
 
+    assert snapshot_a_new.change_category == SnapshotChangeCategory.NON_BREAKING
     assert snapshot_b_new.change_category == SnapshotChangeCategory.INDIRECT_BREAKING
+    assert snapshot_b_new.version != snapshot_b_old.version
 
 
-@pytest.mark.parametrize("materialized", [False, True])
-def test_forward_only_indirect_change_to_view(make_snapshot, materialized: bool):
+@pytest.mark.parametrize(
+    "kind",
+    [
+        ViewKind(),
+        ViewKind(materialized=True),
+        FullKind(),
+        IncrementalByTimeRangeKind(time_column="ds"),
+        IncrementalByUniqueKeyKind(unique_key=["col_a"]),
+    ],
+)
+@pytest.mark.parametrize("forward_only_plan", [False, True])
+def test_indirect_change_with_forward_only_upstream_or_plan(make_snapshot, kind, forward_only_plan):
     snapshot_a_old = make_snapshot(
         SqlModel(
             name="a",
-            query=parse_one("select 1 as col_a"),
+            query=parse_one("select 1 as col_a, 1 as ds"),
+            kind=IncrementalByTimeRangeKind(time_column="ds", forward_only=not forward_only_plan),
         )
     )
     snapshot_a_old.categorize_as(SnapshotChangeCategory.BREAKING)
@@ -4248,8 +4271,8 @@ def test_forward_only_indirect_change_to_view(make_snapshot, materialized: bool)
     snapshot_b_old = make_snapshot(
         SqlModel(
             name="b",
-            query=parse_one("select col_a from a"),
-            kind=ViewKind(materialized=materialized),
+            query=parse_one("select col_a, ds from a"),
+            kind=kind,
         ),
         nodes={'"a"': snapshot_a_old.model},
     )
@@ -4258,7 +4281,8 @@ def test_forward_only_indirect_change_to_view(make_snapshot, materialized: bool)
     snapshot_a_new = make_snapshot(
         SqlModel(
             name="a",
-            query=parse_one("select 1 as col_a, 2 as col_b"),
+            query=parse_one("select 1 as col_a, 1 as ds, 2 as col_b"),
+            kind=IncrementalByTimeRangeKind(time_column="ds", forward_only=not forward_only_plan),
         )
     )
 
@@ -4299,8 +4323,16 @@ def test_forward_only_indirect_change_to_view(make_snapshot, materialized: bool)
         environment_statements=[],
     )
 
-    PlanBuilder(context_diff, forward_only=True).build()
+    PlanBuilder(context_diff, forward_only=forward_only_plan).build()
 
-    # Forward-only indirect changes to views should not always be classified as indirect breaking.
-    # Instead, we want to preserve the standard categorization.
-    assert snapshot_b_new.change_category == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+    if forward_only_plan:
+        # Forward-only indirect changes should preserve the standard categorization.
+        assert snapshot_b_new.change_category == SnapshotChangeCategory.INDIRECT_NON_BREAKING
+        assert snapshot_b_new.is_forward_only
+        assert snapshot_b_new.version == snapshot_b_old.version
+    else:
+        # The early breaking rule runs before forward-only propagation from upstream.
+        assert snapshot_a_new.is_forward_only
+        assert snapshot_b_new.change_category == SnapshotChangeCategory.INDIRECT_BREAKING
+        assert not snapshot_b_new.is_forward_only
+        assert snapshot_b_new.version != snapshot_b_old.version

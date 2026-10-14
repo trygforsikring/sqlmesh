@@ -680,11 +680,12 @@ class PlanBuilder:
                     if mode == AutoCategorizationMode.FULL:
                         snapshot.categorize_as(SnapshotChangeCategory.BREAKING, forward_only)
         elif self._context_diff.indirectly_modified(snapshot.name):
-            if snapshot.is_view and not forward_only:
+            if not forward_only:
                 # We categorize changes as breaking to allow for instantaneous switches in a virtual layer.
                 # Otherwise, there might be a potentially long downtime during MVs recreation.
-                # For non-materialized views, we also apply the same categorization to ensure that
-                # promotion to prod is a virtual update, as required by the orchestrator.
+                # For other model types, we also apply the same categorization to ensure that
+                # promotion to prod is a virtual update, as required by the orchestrator, and to address
+                # the inheritance problem introduced in https://github.com/SQLMesh/sqlmesh/pull/3975.
                 # In the case of forward-only changes this optimization is not applicable because we want to continue
                 # using the same (existing) table version.
                 snapshot.categorize_as(SnapshotChangeCategory.INDIRECT_BREAKING, forward_only)
