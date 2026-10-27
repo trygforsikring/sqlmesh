@@ -2683,6 +2683,7 @@ class ViewStrategy(PromotableStrategy):
             model.columns_to_types,
             replace=must_recreate_view,
             materialized=is_materialized_view,
+            materialized_properties=self._materialized_properties(model),
             view_properties=kwargs.get("physical_properties", model.physical_properties),
             table_description=model.description,
             column_descriptions=model.column_descriptions,
@@ -2726,21 +2727,13 @@ class ViewStrategy(PromotableStrategy):
             return
 
         logger.info("Creating view '%s'", table_name)
-        materialized = self._is_materialized_view(model)
-        materialized_properties = None
-        if materialized:
-            materialized_properties = {
-                "partitioned_by": model.partitioned_by,
-                "clustered_by": model.clustered_by,
-                "partition_interval_unit": model.partition_interval_unit,
-            }
         self.adapter.create_view(
             table_name,
             model.render_query_or_raise(**render_kwargs),
             # Make sure we never replace the view during creation to avoid race conditions in engines with no late binding support.
             replace=False,
             materialized=self._is_materialized_view(model),
-            materialized_properties=materialized_properties,
+            materialized_properties=self._materialized_properties(model),
             view_properties=kwargs.get("physical_properties", model.physical_properties),
             table_description=model.description if is_table_deployable else None,
             column_descriptions=model.column_descriptions if is_table_deployable else None,
@@ -2783,6 +2776,7 @@ class ViewStrategy(PromotableStrategy):
                 model.render_query_or_raise(**render_kwargs),
                 model.columns_to_types,
                 materialized=is_materialized_view,
+                materialized_properties=self._materialized_properties(model),
                 view_properties=model.render_physical_properties(**render_kwargs),
                 table_description=model.description,
                 column_descriptions=model.column_descriptions,
@@ -2830,6 +2824,15 @@ class ViewStrategy(PromotableStrategy):
 
     def _is_materialized_view(self, model: Model) -> bool:
         return isinstance(model.kind, ViewKind) and model.kind.materialized
+
+    def _materialized_properties(self, model: Model) -> t.Optional[t.Dict[str, t.Any]]:
+        if not self._is_materialized_view(model):
+            return None
+        return {
+            "partitioned_by": model.partitioned_by,
+            "clustered_by": model.clustered_by,
+            "partition_interval_unit": model.partition_interval_unit,
+        }
 
 
 C = t.TypeVar("C", bound=CustomKind)

@@ -713,14 +713,18 @@ class DatabricksEngineAdapter(SparkEngineAdapter, GrantsFromInfoSchemaMixin):
             table_kind=table_kind,
         )
         if clustered_by:
-            # Databricks expects wrapped CLUSTER BY expressions
-            clustered_by_exp = exp.Cluster(
-                expressions=[exp.Tuple(expressions=[c.copy() for c in clustered_by])]
-            )
             expressions = properties.expressions if properties else []
-            expressions.append(clustered_by_exp)
+            expressions.append(self._build_clustered_by_exp(clustered_by))
             properties = exp.Properties(expressions=expressions)
         return properties
+
+    def _build_clustered_by_exp(
+        self,
+        clustered_by: t.List[exp.Expr],
+        **kwargs: t.Any,
+    ) -> exp.Cluster:
+        # Databricks expects wrapped CLUSTER BY expressions for tables and materialized views.
+        return exp.Cluster(expressions=[exp.Tuple(expressions=[c.copy() for c in clustered_by])])
 
     def _build_column_defs(
         self,
