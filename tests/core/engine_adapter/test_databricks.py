@@ -471,7 +471,10 @@ def test_insert_overwrite_by_partition_query(
     ]
 
 
-def test_materialized_view_properties(mocker: MockFixture, make_mocked_engine_adapter: t.Callable):
+@pytest.mark.parametrize("columns", [["a"], ["a", "b"]])
+def test_materialized_view_properties(
+    mocker: MockFixture, make_mocked_engine_adapter: t.Callable, columns: t.List[str]
+):
     mocker.patch(
         "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.set_current_catalog"
     )
@@ -483,16 +486,16 @@ def test_materialized_view_properties(mocker: MockFixture, make_mocked_engine_ad
         materialized=True,
         materialized_properties={
             "partitioned_by": [exp.column("ds")],
-            # Clustered by is not supported so we are confirming it is ignored
-            "clustered_by": [exp.column("a")],
+            "clustered_by": [exp.column(c) for c in columns],
             "partition_interval_unit": IntervalUnit.DAY,
         },
     )
 
     sql_calls = to_sql_calls(adapter)
+    clustered_columns = ", ".join(f"`{c}`" for c in columns)
     # https://docs.databricks.com/en/sql/language-manual/sql-ref-syntax-ddl-create-materialized-view.html#syntax
     assert sql_calls == [
-        "CREATE OR REPLACE MATERIALIZED VIEW `test_table` PARTITIONED BY (`ds`) AS SELECT 1",
+        f"CREATE OR REPLACE MATERIALIZED VIEW `test_table` PARTITIONED BY (`ds`) CLUSTER BY ({clustered_columns}) AS SELECT 1",
     ]
 
 

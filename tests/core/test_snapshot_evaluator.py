@@ -700,10 +700,16 @@ def test_evaluate_materialized_view(
 
     # Ensure that the materialized view is recreated even if it exists
     assert adapter_mock.create_view.call_count == 1
+    assert adapter_mock.create_view.call_args.kwargs["materialized_properties"] == {
+        "partitioned_by": [],
+        "clustered_by": [],
+        "partition_interval_unit": None,
+    }
 
 
+@pytest.mark.parametrize("operation", ["create", "insert"])
 def test_evaluate_materialized_view_with_partitioned_by_cluster_by(
-    mocker: MockerFixture, adapter_mock, make_snapshot
+    mocker: MockerFixture, adapter_mock, make_snapshot, operation: str
 ):
     execute_mock = mocker.Mock()
     # Use an engine adapter that supports cluster by/partitioned by
@@ -728,15 +734,23 @@ def test_evaluate_materialized_view_with_partitioned_by_cluster_by(
     snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
     snapshot.add_interval("2023-01-01", "2023-01-01")
 
-    evaluator.create(
-        [snapshot],
-        snapshots={},
-    )
+    if operation == "create":
+        evaluator.create([snapshot], snapshots={})
+        create_sql = "CREATE MATERIALIZED VIEW"
+    else:
+        ViewStrategy(adapter).insert(
+            snapshot.table_name(),
+            model.render_query_or_raise(),
+            model,
+            is_first_insert=True,
+            render_kwargs={},
+        )
+        create_sql = "CREATE OR REPLACE MATERIALIZED VIEW"
 
     execute_mock.assert_has_calls(
         [
             call(
-                f"CREATE MATERIALIZED VIEW `sqlmesh__test_schema`.`test_schema__test_model__{snapshot.version}` PARTITION BY `a` CLUSTER BY `b` AS SELECT `a` AS `a`, `b` AS `b` FROM `tbl` AS `tbl`",
+                f"{create_sql} `sqlmesh__test_schema`.`test_schema__test_model__{snapshot.version}` PARTITION BY `a` CLUSTER BY `b` AS SELECT `a` AS `a`, `b` AS `b` FROM `tbl` AS `tbl`",
                 False,
             ),
         ]
@@ -780,6 +794,11 @@ def test_evaluate_materialized_view_with_execution_time_macro(
         model.columns_to_types,
         replace=True,
         materialized=True,
+        materialized_properties={
+            "partitioned_by": [],
+            "clustered_by": [],
+            "partition_interval_unit": None,
+        },
         view_properties={},
         table_description=None,
         column_descriptions={},
@@ -1634,6 +1653,7 @@ def test_migrate_materialized_view_recreates_when_comments_only_in_schema_def(
     model = SqlModel(
         name="test_schema.test_model",
         kind=ViewKind(materialized=True),
+        clustered_by=[exp.column("c")],
         description="my_description",
         column_descriptions={"c": "new c description", "a": "new a description"},
         query=parse_one("SELECT c, a FROM tbl"),
@@ -1674,6 +1694,11 @@ def test_migrate_materialized_view_recreates_when_comments_only_in_schema_def(
     assert create_view_args[2] == model.columns_to_types
     assert create_view_kwargs == {
         "materialized": True,
+        "materialized_properties": {
+            "partitioned_by": [],
+            "clustered_by": [exp.column("c", quoted=True)],
+            "partition_interval_unit": None,
+        },
         "view_properties": {},
         "table_description": "my_description",
         "column_descriptions": {"c": "new c description", "a": "new a description"},
