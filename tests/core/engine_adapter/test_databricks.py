@@ -10,10 +10,46 @@ from sqlmesh.core import dialect as d
 from sqlmesh.core.engine_adapter import DatabricksEngineAdapter
 from sqlmesh.core.engine_adapter.shared import DataObject, DataObjectType
 from sqlmesh.core.node import IntervalUnit
+from sqlmesh.core.snapshot.evaluator import ViewStrategy
 from sqlmesh.utils.errors import SQLMeshError
 from tests.core.engine_adapter import to_sql_calls
 
+
 pytestmark = [pytest.mark.databricks, pytest.mark.engine]
+
+
+# Extra test for verifying DBx fix for refreshing existing MVs
+# See https://gitlab.devops.prdroot.net/service/dwh/edh/tryg360-universe/tryg-360-next-dbx/-/issues/8#particularly-for-dbx-materialized-views
+def test_databricks_materialized_view_refresh_quotes_table_name(
+    mocker: MockFixture, make_mocked_engine_adapter: t.Callable
+):
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.table_exists",
+        return_value=True,
+    )
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.databricks.DatabricksEngineAdapter.set_current_catalog"
+    )
+
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+
+    strategy = mocker.Mock()
+    strategy.adapter = adapter
+    strategy._is_materialized_view.return_value = True
+
+    ViewStrategy.insert(
+        strategy,
+        "test_catalog.test_schema.test_view",
+        parse_one("SELECT 1"),
+        model=mocker.Mock(),
+        is_first_insert=False,
+        render_kwargs={},
+    )
+
+    sql_calls = to_sql_calls(adapter)
+    assert sql_calls == [
+        "REFRESH MATERIALIZED VIEW `test_catalog`.`test_schema`.`test_view` SYNC",
+    ]
 
 
 def _query_tags_map(*items: t.Optional[str]) -> exp.Map:

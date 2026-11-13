@@ -2672,6 +2672,31 @@ class ViewStrategy(PromotableStrategy):
             is_materialized_view and is_first_insert
         )
 
+        # DBx fix for refreshing existing MVs
+        # See https://gitlab.devops.prdroot.net/service/dwh/edh/tryg360-universe/tryg-360-next-dbx/-/issues/8#particularly-for-dbx-materialized-views
+        if self.adapter.dialect == "databricks" and is_materialized_view and not is_first_insert:
+            if self.adapter.table_exists(table_name):
+                logger.info("Refreshing the materialized view '%s'", table_name)
+                # Following code should go in proper place, e.g. sqlmesh/core/engine_adapter/databricks.py
+                # We could consider putting some effort into refactoring/patching SQLGlot's refresh_sql()
+                quoted_table_name = self.adapter._to_sql(
+                    exp.to_table(table_name),
+                    quote=self.adapter.QUOTE_IDENTIFIERS_IN_VIEWS,
+                )
+
+                self.adapter.execute(f"REFRESH MATERIALIZED VIEW {quoted_table_name} SYNC")
+                """
+                    # This doesn't work as expected since SQLGlot doesn't support MVs in Databricks. REFRESH MATERIALIZED VIEW defaults to REFRESH TABLE
+                    self.adapter.execute(
+                        exp.Refresh(
+                            this=table_name,
+                            kind="MATERIALIZED VIEW",
+                        ),
+                        quote_identifiers=self.adapter.QUOTE_IDENTIFIERS_IN_VIEWS,
+                    )
+                    """
+                return
+
         if self.adapter.table_exists(table_name) and not must_recreate_view:
             logger.info("Skipping creation of the view '%s'", table_name)
             return
@@ -2683,7 +2708,17 @@ class ViewStrategy(PromotableStrategy):
             model.columns_to_types,
             replace=must_recreate_view,
             materialized=is_materialized_view,
-            materialized_properties=self._materialized_properties(model),
+            # Fix for supporting MV clustered_by
+            # See this MR: https://gitlab.devops.prdroot.net/service/dwh/edh/tryg360-universe/platform-source/-/merge_requests/2021
+            materialized_properties=(
+                {
+                    "partitioned_by": model.partitioned_by,
+                    "clustered_by": model.clustered_by,
+                    "partition_interval_unit": model.partition_interval_unit,
+                }
+                if is_materialized_view
+                else None
+            ),
             view_properties=kwargs.get("physical_properties", model.physical_properties),
             table_description=model.description,
             column_descriptions=model.column_descriptions,
