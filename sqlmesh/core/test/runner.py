@@ -5,6 +5,7 @@ import threading
 import typing as t
 import unittest
 from io import StringIO
+from contextlib import nullcontext
 
 import concurrent
 from concurrent.futures import ThreadPoolExecutor
@@ -144,10 +145,12 @@ def run_tests(
         if not test:
             return None
 
-        result = t.cast(
-            ModelTextTestResult,
-            ModelTextTestRunner().run(t.cast(unittest.TestCase, test)),
-        )
+        properties = test.model.render_session_properties()
+        with engine_adapter.session(properties) if properties else nullcontext():
+            result = t.cast(
+                ModelTextTestResult,
+                ModelTextTestRunner().run(t.cast(unittest.TestCase, test)),
+            )
 
         with lock:
             combined_results.merge(result)

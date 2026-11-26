@@ -27,7 +27,7 @@ import logging
 import typing as t
 import sys
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import reduce
 
 from sqlglot import exp, select
@@ -1401,17 +1401,19 @@ class SnapshotEvaluator:
             **kwargs,
         }
 
-        if snapshot.is_model:
-            query = snapshot.model.render_audit_query(audit, **kwargs)
-        elif isinstance(audit, StandaloneAudit):
-            query = audit.render_audit_query(**kwargs)
-        else:
-            raise SQLMeshError("Expected model or standalone audit. {snapshot}: {audit}")
+        properties = snapshot.model.render_session_properties(**kwargs) if snapshot.is_model else {}
+        with adapter.session(properties) if properties else nullcontext():
+            if snapshot.is_model:
+                query = snapshot.model.render_audit_query(audit, **kwargs)
+            elif isinstance(audit, StandaloneAudit):
+                query = audit.render_audit_query(**kwargs)
+            else:
+                raise SQLMeshError("Expected model or standalone audit. {snapshot}: {audit}")
 
-        count, *_ = adapter.fetchone(
-            select("COUNT(*)").from_(query.subquery("audit")),
-            quote_identifiers=True,
-        )  # type: ignore
+            count, *_ = adapter.fetchone(
+                select("COUNT(*)").from_(query.subquery("audit")),
+                quote_identifiers=True,
+            )  # type: ignore
 
         return AuditResult(
             audit=audit,
@@ -1599,27 +1601,32 @@ class SnapshotEvaluator:
             A dictionary of snapshot IDs to existing data objects. If the data object for a snapshot is not found,
             it will not be included in the dictionary.
         """
-        tables_by_gateway_and_schema: t.Dict[t.Union[str, None], t.Dict[exp.Table, set[str]]] = (
+        tables_by_gateway_and_schema: t.Dict[t.Union[str, None], t.Dict[t.Tuple[exp.Table, str], set[str]]] = (
             defaultdict(lambda: defaultdict(set))
         )
+        models_by_group: t.Dict[t.Tuple[t.Optional[str], exp.Table, str], Model] = {}
         snapshots_by_table_name: t.Dict[exp.Table, t.Dict[str, Snapshot]] = defaultdict(dict)
         for snapshot in target_snapshots:
             if not snapshot.is_model or snapshot.is_symbolic:
                 continue
             table = table_name_callable(snapshot)
             table_schema = d.schema_(table.db, catalog=table.catalog)
-            tables_by_gateway_and_schema[snapshot.model_gateway][table_schema].add(table.name)
+            project = snapshot.model.project
+            tables_by_gateway_and_schema[snapshot.model_gateway][(table_schema, project)].add(table.name)
+            models_by_group.setdefault((snapshot.model_gateway, table_schema, project), snapshot.model)
             snapshots_by_table_name[table_schema][table.name] = snapshot
 
         def _get_data_objects_in_schema(
             schema: exp.Table,
             object_names: t.Optional[t.Set[str]] = None,
             gateway: t.Optional[str] = None,
+            project: str = "",
         ) -> t.List[DataObject]:
             logger.info("Listing data objects in schema %s", schema.sql())
-            return self.get_adapter(gateway).get_data_objects(
-                schema, object_names, safe_to_cache=True
-            )
+            adapter = self.get_adapter(gateway)
+            properties = models_by_group[(gateway, schema, project)].render_session_properties()
+            with adapter.session(properties) if properties else nullcontext():
+                return adapter.get_data_objects(schema, object_names, safe_to_cache=True)
 
         with self.concurrent_context():
             snapshot_id_to_obj: t.Dict[SnapshotId, DataObject] = {}
@@ -1629,12 +1636,12 @@ class SnapshotEvaluator:
                 results = concurrent_apply_to_values(
                     schema_list,
                     lambda s: _get_data_objects_in_schema(
-                        schema=s, object_names=tables_by_schema.get(s), gateway=gateway
+                        schema=s[0], object_names=tables_by_schema.get(s), gateway=gateway, project=s[1]
                     ),
                     self.ddl_concurrent_tasks,
                 )
 
-                for schema, objs in zip(schema_list, results):
+                for (schema, _), objs in zip(schema_list, results):
                     snapshots_by_name = snapshots_by_table_name.get(schema, {})
                     for obj in objs:
                         if obj.name in snapshots_by_name:

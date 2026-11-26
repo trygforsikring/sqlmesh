@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import typing as t
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -42,14 +43,16 @@ def create_external_models_file(
             internal models from being misclassified as external in multi-repo setups.
     """
     known_models: t.Dict[str, Model] = all_models if all_models is not None else models
-    external_model_fqns = set()
+    external_models: t.Dict[str, Model] = {}
 
     for fqn, model in models.items():
         if model.kind.is_external:
-            external_model_fqns.add(fqn)
+            external_models.setdefault(fqn, model)
         for dep in model.depends_on:
             if dep not in known_models:
-                external_model_fqns.add(dep)
+                external_models.setdefault(dep, model)
+
+    external_model_fqns = set(external_models)
 
     # Make sure we don't convert internal models into external ones.
     existing_model_fqns = state_reader.nodes_exist(external_model_fqns, exclude_external=True)
@@ -60,6 +63,11 @@ def create_external_models_file(
             "Perhaps these models have been removed, while downstream models that reference them weren't updated accordingly."
         )
         external_model_fqns -= existing_model_fqns
+
+    def _get_columns(table: str) -> t.Tuple[str, t.Optional[t.Dict[str, t.Any]]]:
+        properties = external_models[table].render_session_properties()
+        with adapter.session(properties) if properties else nullcontext():
+            return table, get_columns(adapter, dialect, table, strict)
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         gateway_part = {"gateway": gateway} if gateway else {}
@@ -72,7 +80,7 @@ def create_external_models_file(
             }
             for table, columns in sorted(
                 pool.map(
-                    lambda table: (table, get_columns(adapter, dialect, table, strict)),
+                    _get_columns,
                     external_model_fqns,
                 )
             )
